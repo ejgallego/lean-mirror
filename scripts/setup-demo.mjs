@@ -10,7 +10,7 @@ async function run(command, args, { cwd = root, quiet = false, env = process.env
     const child = spawn(command, args, { cwd, env, stdio: quiet ? "ignore" : "inherit" });
     child.once("error", reject);
     child.once("exit", (code, signal) => {
-      if (code === 0) resolve();
+      if (code === 0) resolve(undefined);
       else reject(new Error(`${command} ${args.join(" ")} failed (${signal ?? code}).`));
     });
   });

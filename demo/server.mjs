@@ -223,7 +223,8 @@ async function handleHttpRequest(req, res) {
     return;
   }
   if (req.method === "DELETE" && new URL(req.url, `http://${host}:${port}`).pathname === DEMO_ENDPOINTS.rustSession) {
-    await demoWorkspace.releaseRustBlockSession(new URL(req.url, `http://${host}:${port}`).searchParams.get("key"));
+    const key = new URL(req.url, `http://${host}:${port}`).searchParams.get("key");
+    if (key) await demoWorkspace.releaseRustBlockSession(key);
     res.writeHead(204, withCorsHeaders(req)); res.end(); return;
   }
   if (req.method === "POST" && req.url === DEMO_ENDPOINTS.rustDocument) {

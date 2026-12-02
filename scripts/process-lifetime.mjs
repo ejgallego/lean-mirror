@@ -5,7 +5,7 @@ export async function stopChild(child, graceMs = 3000) {
     const timer = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }, graceMs);
-    child.once("exit", () => { clearTimeout(timer); resolve(); });
+    child.once("exit", () => { clearTimeout(timer); resolve(undefined); });
     child.kill("SIGTERM");
   });
 }

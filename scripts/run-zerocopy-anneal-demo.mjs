@@ -348,6 +348,7 @@ async function switchExample(apiBase, id) {
 }
 
 async function warmExamples(apiBase, activeExample, timeoutMs) {
+  /** @type {any} */
   const session = await fetchSession(apiBase, timeoutMs);
   const examples = Array.isArray(session.availableExamples) && session.availableExamples.length > 0
     ? session.availableExamples.map((example) => example.id)

@@ -186,14 +186,13 @@ export function createDemoWorkspace(demoDir, options = {}) {
 
   async function ensureRustBlockWorkspace(key, code) {
     if (rustSessions.size >= (options.maxRustBlockSessions ?? 8)) {
-      const error = new Error("Too many allocated Rust sessions.");
-      error.code = "ERR_RUST_SESSION_CAPACITY";
-      throw error;
+      throw Object.assign(new Error("Too many allocated Rust sessions."), { code: "ERR_RUST_SESSION_CAPACITY" });
     }
     // Reserve a slot before any filesystem work. Active sessions and pending
     // allocations share the same capacity until their workspaces are removed.
     key = `${slugify(key).slice(0, 64)}:${randomUUID()}`;
     const { documentPath, rootPath, slug } = rustBlockPaths(key);
+    /** @type {{ key: string; slug: string; rootPath: string; active: boolean; retired: boolean; expiry: ReturnType<typeof setTimeout> | null; releasePromise?: Promise<void> | null }} */
     const entry = { key, slug, rootPath, active: false, retired: false, expiry: null };
     rustSessions.set(key, entry);
     try {
@@ -268,9 +267,10 @@ export function createDemoWorkspace(demoDir, options = {}) {
 
   function assertRustMainTarget(uri) {
     if (uri === rustMainUri) return;
-    const error = new Error("Rust document changed; refresh the demo before saving or regenerating.");
-    error.code = "ERR_LEAN_DOCUMENT_CONFLICT";
-    throw error;
+    throw Object.assign(
+      new Error("Rust document changed; refresh the demo before saving or regenerating."),
+      { code: "ERR_LEAN_DOCUMENT_CONFLICT" },
+    );
   }
 
   async function refreshRustMainArtifacts(payload) {
@@ -480,9 +480,10 @@ export function createDemoWorkspace(demoDir, options = {}) {
       try {
         const committed = await rustSourceStore().read(rustMainUri);
         if (committed.revision !== payload.diskRevision || committed.text !== payload.code) {
-          const error = new Error("Regeneration requires an acknowledged source snapshot. Save the source first.");
-          error.code = "ERR_LEAN_DOCUMENT_CONFLICT";
-          throw error;
+          throw Object.assign(
+            new Error("Regeneration requires an acknowledged source snapshot. Save the source first."),
+            { code: "ERR_LEAN_DOCUMENT_CONFLICT" },
+          );
         }
         setPreparationStatus("preparing", "Generating from the acknowledged Rust source.");
         await configureExternalWorkspace();
@@ -566,9 +567,9 @@ export function createDemoWorkspace(demoDir, options = {}) {
     async readDocument(uri) {
       const path = fileURLToPath(uri);
       if (!allowedDocumentRoots.some((root) => path === root || path.startsWith(`${root}/`))) {
-        const error = new Error("URI outside demo workspace");
-        error.code = "ERR_DEMO_DOCUMENT_OUTSIDE_WORKSPACE";
-        throw error;
+        throw Object.assign(new Error("URI outside demo workspace"), {
+          code: "ERR_DEMO_DOCUMENT_OUTSIDE_WORKSPACE",
+        });
       }
       return readFile(path, "utf8");
     },

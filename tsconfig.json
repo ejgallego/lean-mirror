@@ -9,7 +9,6 @@
     "declarationMap": true,
     "sourceMap": true,
     "esModuleInterop": true,
-    "ignoreDeprecations": "6.0",
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
     "noUnusedLocals": true,
@@ -17,11 +16,10 @@
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "allowSyntheticDefaultImports": true,
-    "baseUrl": ".",
     "paths": {
-      "@leanprover/editor-platform": ["packages/editor-platform/src/index.ts"],
-      "codemirror-lean4-lsp/infoview": ["src/infoview.ts"],
-      "codemirror-lean4-lsp": ["src/index.ts"]
+      "@leanprover/editor-platform": ["./packages/editor-platform/src/index.ts"],
+      "codemirror-lean4-lsp/infoview": ["./src/infoview.ts"],
+      "codemirror-lean4-lsp": ["./src/index.ts"]
     },
     "types": ["node", "vitest/globals"]
   },

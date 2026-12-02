@@ -87,6 +87,7 @@ async function waitForBackend(child, timeoutMs = 120_000) {
         signal: AbortSignal.timeout(1_000),
       });
       if (response.ok) {
+        /** @type {any} */
         const status = await response.json();
         if (status?.phase === "ready") {
           return;

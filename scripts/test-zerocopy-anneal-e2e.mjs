@@ -80,13 +80,14 @@ async function fetchSession() {
     // that work and then all start together when preparation completes.
     const statusResponse = await fetch(`${demo.backendUrl}/status`, { signal: controller.signal });
     if (!statusResponse.ok) throw new Error(`status request returned ${statusResponse.status}`);
+    /** @type {any} */
     const preparationStatus = await statusResponse.json();
     if (preparationStatus.phase !== "ready") return { preparationStatus, availableExamples: [] };
     const response = await fetch(`${demo.backendUrl}/session`, { signal: controller.signal });
     if (!response.ok) {
       throw new Error(`session request returned ${response.status}`);
     }
-    return await response.json();
+    return /** @type {any} */ (await response.json());
   } finally {
     clearTimeout(timeout);
   }

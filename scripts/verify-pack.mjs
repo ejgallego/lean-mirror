@@ -12,6 +12,7 @@ const npmCache =
   process.env.PACK_CHECK_NPM_CACHE ??
   join(root, ".demo-cache", "npm-pack-cache");
 
+/** @returns {never} */
 function fail(message) {
   console.error(`[pack:check] ${message}`);
   process.exit(1);
@@ -74,6 +75,7 @@ const disallowedPrefixes = [
 const disallowedFiles = [
   "playwright.config.ts",
   "tsconfig.build.json",
+  "tsconfig.js.json",
   "tsconfig.json",
   "vitest.config.ts",
 ];
