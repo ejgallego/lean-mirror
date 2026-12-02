@@ -2,6 +2,7 @@ export interface AnnealGenerationInfo {
   annealArgs: string[];
   key: string;
   registryPath: string;
+  rustHostFingerprint: string;
   rustRelativePath: string;
   targetDir: string;
 }

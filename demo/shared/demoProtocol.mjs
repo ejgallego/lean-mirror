@@ -50,6 +50,9 @@ export function parseDemoSession(value) {
       ? {}
       : { rustMainDocumentUri: expectString(record.rustMainDocumentUri, "rustMainDocumentUri") }),
     ...(record.rustMainDiskRevision === undefined ? {} : { rustMainDiskRevision: expectString(record.rustMainDiskRevision, "rustMainDiskRevision") }),
+    ...(record.rustMainGeneratedFingerprint === undefined
+      ? {}
+      : { rustMainGeneratedFingerprint: expectString(record.rustMainGeneratedFingerprint, "rustMainGeneratedFingerprint") }),
     ...(record.rustMainWebsocketUrl === undefined
       ? {}
       : { rustMainWebsocketUrl: expectString(record.rustMainWebsocketUrl, "rustMainWebsocketUrl") }),

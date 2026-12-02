@@ -68,6 +68,7 @@ export function createDemoWorkspace(demoDir, options = {}) {
   let embeddedLeanDefaultImports = [];
   let embeddedLeanPreamble = [];
   let embeddedLeanPostamble = [];
+  let rustMainGeneratedFingerprint;
   let allowedDocumentRoots = [];
   let rustMainUpdateQueue = Promise.resolve();
   let preparationStatus = createPreparationStatus("idle", "Waiting to prepare demo workspace.");
@@ -289,13 +290,13 @@ export function createDemoWorkspace(demoDir, options = {}) {
     };
   }
 
-  function enqueueWorkspaceChange(change) {
+  function enqueueWorkspaceOperation(change) {
     const job = rustMainUpdateQueue.then(change);
     rustMainUpdateQueue = job.catch(() => {});
     return job;
   }
   function enqueueRustMainUpdate(payload) {
-    return enqueueWorkspaceChange(() => refreshRustMainArtifacts(payload));
+    return enqueueWorkspaceOperation(() => refreshRustMainArtifacts(payload));
   }
 
   async function configureExternalWorkspace() {
@@ -347,6 +348,27 @@ export function createDemoWorkspace(demoDir, options = {}) {
       rustMainPath: nextRustMainPath,
     });
 
+    const nextEmbeddedLeanContext = {
+      defaultImports: inferredContext.defaultImports.length > 0
+        ? inferredContext.defaultImports
+        : ["Anneal", "Generated"],
+      externalMode,
+      postamble: inferredContext.postamble,
+      preamble: inferredContext.preamble.length > 0
+        ? inferredContext.preamble
+        : [
+            "set_option linter.dupNamespace false",
+            "set_option linter.unusedVariables false",
+            "open Aeneas Aeneas.Std Result",
+            "noncomputable section",
+            "inject_builtins",
+          ],
+      sourceName: basename(nextRustMainPath),
+      sourcePath: nextRustMainPath,
+    };
+    setPreparationStatus("preparing", "Preparing embedded Lean document.");
+    await ensureEmbeddedLeanArtifacts(nextEmbeddedLeanPath, nextEmbeddedLeanContext);
+
     rustSourceRootDir = nextRustWorkspaceDir;
     rustWorkspaceDir = nextRustAnalyzerDir;
     rustMainPath = nextRustMainPath;
@@ -354,19 +376,10 @@ export function createDemoWorkspace(demoDir, options = {}) {
     embeddedLeanPath = nextEmbeddedLeanPath;
     documentPath = nextEmbeddedLeanPath;
     helperPath = nextEmbeddedLeanPath;
-    embeddedLeanDefaultImports = inferredContext.defaultImports.length > 0
-      ? inferredContext.defaultImports
-      : ["Anneal", "Generated"];
-    embeddedLeanPreamble = inferredContext.preamble.length > 0
-      ? inferredContext.preamble
-      : [
-          "set_option linter.dupNamespace false",
-          "set_option linter.unusedVariables false",
-          "open Aeneas Aeneas.Std Result",
-          "noncomputable section",
-          "inject_builtins",
-        ];
-    embeddedLeanPostamble = inferredContext.postamble;
+    embeddedLeanDefaultImports = nextEmbeddedLeanContext.defaultImports;
+    embeddedLeanPreamble = nextEmbeddedLeanContext.preamble;
+    embeddedLeanPostamble = nextEmbeddedLeanContext.postamble;
+    rustMainGeneratedFingerprint = externalWorkspace.generationInfo?.rustHostFingerprint;
     refreshSessionPaths();
   }
 
@@ -452,13 +465,14 @@ export function createDemoWorkspace(demoDir, options = {}) {
       rustRootUri,
       rustMainDocumentUri: rustMainUri,
       rustMainDiskRevision: snapshot.revision,
+      rustMainGeneratedFingerprint,
       rustMainWebsocketUrl,
       websocketUrl,
     };
   }
 
   function regenerateRustMainDocument(payload, urls) {
-    return enqueueWorkspaceChange(async () => {
+    return enqueueWorkspaceOperation(async () => {
       assertRustMainTarget(payload.uri);
       if (!canRegenerateExternalWorkspace()) {
         throw new Error("Regeneration is only available for manifest-backed external Anneal demos.");
@@ -472,7 +486,6 @@ export function createDemoWorkspace(demoDir, options = {}) {
         }
         setPreparationStatus("preparing", "Generating from the acknowledged Rust source.");
         await configureExternalWorkspace();
-        await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
         setPreparationStatus("ready", "Demo workspace ready.");
         return readSessionPayload(urls);
       } catch (error) {
@@ -524,9 +537,12 @@ export function createDemoWorkspace(demoDir, options = {}) {
       try {
         setPreparationStatus("preparing", "Checking demo prerequisites.");
         await ensureDemoPrerequisites({ leanOnly: env.LEAN_DEMO_LEAN_ONLY === "1" });
-        await configureExternalWorkspace();
-        setPreparationStatus("preparing", "Preparing embedded Lean document.");
-        await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
+        if (externalMode) {
+          await configureExternalWorkspace();
+        } else {
+          setPreparationStatus("preparing", "Preparing embedded Lean document.");
+          await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
+        }
         setPreparationStatus("preparing", "Checking local demo artifacts.");
         await ensureDemoArtifacts(workspaceDir, { externalMode });
         setPreparationStatus("ready", "Demo workspace ready.");
@@ -538,7 +554,9 @@ export function createDemoWorkspace(demoDir, options = {}) {
         throw error;
       }
     },
-    readSession: readSessionPayload,
+    readSession(urls) {
+      return enqueueWorkspaceOperation(() => readSessionPayload(urls));
+    },
     readPreparationStatus() {
       return preparationStatus;
     },
@@ -556,7 +574,7 @@ export function createDemoWorkspace(demoDir, options = {}) {
     },
     rustBlockPaths,
     switchExample(exampleId) {
-      return enqueueWorkspaceChange(async () => {
+      return enqueueWorkspaceOperation(async () => {
         if (!externalMode || externalExamplePresets.length === 0) {
           throw new Error("No switchable external examples are configured.");
         }
@@ -569,13 +587,11 @@ export function createDemoWorkspace(demoDir, options = {}) {
         activeExternalExampleId = exampleId;
         try {
           await configureExternalWorkspace();
-          await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
           setPreparationStatus("ready", `${demoDescriptor().activeExampleLabel} ready.`);
         } catch (error) {
           activeExternalExampleId = previousExampleId;
           try {
             await configureExternalWorkspace();
-            await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
           } catch {
             // Preserve the original switch error; the next explicit prepare/switch will report fresh status.
           }

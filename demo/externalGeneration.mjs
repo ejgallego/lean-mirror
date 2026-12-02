@@ -317,6 +317,7 @@ export async function computeAnnealGenerationInfo(options) {
     annealArgs: [...options.annealArgs],
     key: createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 24),
     registryPath: generationRegistryPath(options.targetManifestPath),
+    rustHostFingerprint: identity.rustSource,
     rustRelativePath,
     targetDir: generationTargetDir(options.targetManifestPath),
   };

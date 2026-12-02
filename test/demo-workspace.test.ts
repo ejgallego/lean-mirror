@@ -113,7 +113,7 @@ async function registerFakeGeneration(options: {
   await registerAnnealGeneration(info, leanRoot);
 }
 
-async function createSwitchableExternalFixture(identicalSources = false): Promise<{ workspace: DemoWorkspace }> {
+async function createSwitchableExternalFixture(identicalSources = false) {
   const demoDir = await mkdtemp(join(tmpdir(), "lean-mirror-demo-"));
   tempDirs.push(demoDir);
   const checkoutRoot = join(demoDir, "zerocopy");
@@ -173,7 +173,7 @@ async function createSwitchableExternalFixture(identicalSources = false): Promis
     },
   });
   await workspace.prepare();
-  return { workspace };
+  return { workspace, annealRoot, targetManifestPath, toolManifestPath };
 }
 
 afterEach(async () => {
@@ -399,6 +399,65 @@ it("validates a queued save after an external example switch even when disk hash
   expect(second.rustMainDiskRevision).toBe(first.rustMainDiskRevision);
   expect(second.initialDoc).toBe(first.initialDoc);
   expect(await readFile(new URL(first.rustMainDocumentUri!), "utf8")).toBe(first.initialDoc);
+});
+
+it("reads one workspace generation while switching external examples", async () => {
+  const { workspace } = await createSwitchableExternalFixture();
+  const urls = { websocketUrl: "ws://lean", rustMainWebsocketUrl: "ws://rust" };
+
+  const before = workspace.readSession(urls);
+  const switching = workspace.switchExample("second");
+  const after = workspace.readSession(urls);
+  const [first, , second] = await Promise.all([before, switching, after]);
+
+  for (const [session, id] of [[first, "first"], [second, "second"]] as const) {
+    const source = `pub fn ${id}() {}\n`;
+    expect(session.activeExampleId).toBe(id);
+    expect(session.documentUri).toMatch(new RegExp(`/${id}\\.rs$`));
+    expect(session.rustMainDocumentUri).toBe(session.documentUri);
+    expect(session.initialDoc).toBe(source);
+    expect(session.rustMainDiskRevision).toBe(createHash("sha256").update(source).digest("hex"));
+    expect(session.rustMainGeneratedFingerprint).toBe(source);
+  }
+  expect(second.embeddedLeanDocumentUri).not.toBe(first.embeddedLeanDocumentUri);
+});
+
+it("reports the generated fingerprint and projection URI after restoring earlier Rust source", async () => {
+  const { workspace, annealRoot, targetManifestPath, toolManifestPath } = await createSwitchableExternalFixture();
+  const urls = { websocketUrl: "ws://lean", rustMainWebsocketUrl: "ws://rust" };
+  const initial = await workspace.readSession(urls);
+  const uri = initial.rustMainDocumentUri!;
+  const changedSource = "pub fn changed() {}\n";
+  const changed = await workspace.updateRustMainDocument({
+    uri, code: changedSource, diskRevision: initial.rustMainDiskRevision!, revision: 1,
+  });
+  await registerFakeGeneration({
+    annealArgs: ["--example", "first"],
+    rustPath: workspace.paths.rustMainPath,
+    targetManifestPath,
+    targetRoot: annealRoot,
+    toolManifestPath,
+  });
+  const generated = await workspace.regenerateRustMainDocument({
+    uri, code: changedSource, diskRevision: changed.diskRevision, revision: 1,
+  }, urls);
+  expect(generated.embeddedLeanDocumentUri).not.toBe(initial.embeddedLeanDocumentUri);
+  expect(generated.rustMainGeneratedFingerprint).toBe(changedSource);
+
+  const restored = await workspace.updateRustMainDocument({
+    uri, code: initial.initialDoc, diskRevision: generated.rustMainDiskRevision!, revision: 2,
+  });
+  const session = await workspace.readSession(urls);
+  expect(restored.leanDocumentUri).toBe(generated.embeddedLeanDocumentUri);
+  expect(session.embeddedLeanDocumentUri).toBe(generated.embeddedLeanDocumentUri);
+  expect(session.rustMainGeneratedFingerprint).toBe(changedSource);
+  expect(session.initialDoc).toBe(initial.initialDoc);
+
+  const recovered = await workspace.regenerateRustMainDocument({
+    uri, code: initial.initialDoc, diskRevision: restored.diskRevision, revision: 2,
+  }, urls);
+  expect(recovered.embeddedLeanDocumentUri).toBe(initial.embeddedLeanDocumentUri);
+  expect(recovered.rustMainGeneratedFingerprint).toBe(initial.initialDoc);
 });
 
 it("reserves Rust workspace slots before allocation and releases them after removal", async () => {

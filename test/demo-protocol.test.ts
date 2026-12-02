@@ -29,10 +29,12 @@ describe("demo protocol", () => {
         updatedAt: "2026-05-26T00:00:00.000Z",
       },
       rustMainDocumentUri: "file:///workspace/Main.rs",
+      rustMainGeneratedFingerprint: "fn main() {}\n",
       rustMainWebsocketUrl: "ws://127.0.0.1:7357/rust-main-lsp",
       websocketUrl: "ws://127.0.0.1:7357/lsp",
     });
 
+    expect(session.rustMainGeneratedFingerprint).toBe("fn main() {}\n");
     expect(session.documents).toEqual(["file:///workspace/Main.rs"]);
     expect(session.documentLanguageIds).toEqual({
       "file:///workspace/Main.rs": "rust",

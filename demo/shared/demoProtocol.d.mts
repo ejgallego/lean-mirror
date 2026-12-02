@@ -32,6 +32,7 @@ export interface DemoSession {
   rustRootUri?: string;
   rustMainDocumentUri?: string;
   rustMainDiskRevision?: string;
+  rustMainGeneratedFingerprint?: string;
   rustMainWebsocketUrl?: string;
   websocketUrl: string;
 }

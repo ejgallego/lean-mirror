@@ -108,7 +108,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
   let lastEmbeddedLeanDocument: EmbeddedLeanDocument | null = null;
   let lastRustMainSourceSent: string | null = null;
   let leanInitializeResult: lsp.InitializeResult | null = null;
-  let rustMainBaselineFingerprint: string | null = null;
+  let generatedLeanWorkspace: { uri: string | undefined; rustFingerprint: string } | null = null;
   let rustMainExtractionFresh: boolean | null = null;
   let rustMainRegenerationInFlight = false;
   let regenerationMode = loadRegenerationMode();
@@ -208,9 +208,27 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     return session.documentLanguageIds?.[uri] ?? (uri.endsWith(".rs") ? "rust" : "lean4");
   }
 
+  function recordGeneratedWorkspace(generated: DemoSession, source: string): void {
+    generatedLeanWorkspace = {
+      uri: generated.embeddedLeanDocumentUri,
+      rustFingerprint: generated.rustMainGeneratedFingerprint ?? embeddedLeanHostFingerprint(source),
+    };
+    const boundUri = session.embeddedLeanDocumentUri;
+    if (generatedLeanWorkspace.uri !== boundUri) {
+      // The old Lean session cannot check the projection now written by the backend.
+      lastEmbeddedLeanDocument = null;
+      embeddedLeanDiagnosticGate.beginEdit();
+      embeddedEditors.setDiagnostics("lean", new Map());
+      if (boundUri) options.ui.setDocumentDiagnostics(boundUri, []);
+    }
+  }
+
   function refreshLeanWorkspaceArtifacts(result: {
     leanDocumentUri: string;
-  }, leanDocument: string): void {
+  }, document: EmbeddedLeanDocument): void {
+    if (result.leanDocumentUri !== session.embeddedLeanDocumentUri) return;
+    lastEmbeddedLeanDocument = document;
+    const leanDocument = document.doc;
     const leanFile = workspace?.getFile(result.leanDocumentUri);
     if (leanFile) {
       embeddedLeanDiagnosticGate.beginEdit();
@@ -528,13 +546,14 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
       setRegenerateControlState();
       return true;
     }
-    if (rustMainBaselineFingerprint === null) {
+    if (!generatedLeanWorkspace) {
       options.ui.setExtractionState("Checking", "pending");
       rustMainExtractionFresh = null;
       setRegenerateControlState();
       return true;
     }
-    const fresh = embeddedLeanHostFingerprint(source) === rustMainBaselineFingerprint;
+    const workspaceMatches = generatedLeanWorkspace.uri === session.embeddedLeanDocumentUri;
+    const fresh = workspaceMatches && embeddedLeanHostFingerprint(source) === generatedLeanWorkspace.rustFingerprint;
     const previousFresh = rustMainExtractionFresh;
     rustMainExtractionFresh = fresh;
     options.ui.setExtractionState(fresh ? "Fresh" : "Stale", fresh ? "fresh" : "stale");
@@ -547,8 +566,10 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     if (config.logTransition !== false && fresh !== previousFresh) {
       options.ui.logEvent(
         fresh
-          ? "Rust host matches the startup extraction again."
-          : "Rust changed outside embedded Lean blocks; generated Lean is stale until regeneration.",
+          ? "Rust host matches the generated Lean workspace again."
+          : workspaceMatches
+            ? "Rust changed outside embedded Lean blocks; generated Lean is stale until regeneration."
+            : "Lean is still connected to an earlier workspace. Regenerate to reconnect.",
       );
     }
     return fresh;
@@ -582,7 +603,6 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
         postamble: session.embeddedLeanPostamble ?? [],
         sourceName: uri.split("/").at(-1) ?? "Main.rs",
       });
-      const leanDocument = embeddedLeanDocument.doc;
       rustMainQueue = rustMainQueue
         .then(async () => {
           if (disposed || revision !== rustMainRevision) {
@@ -610,8 +630,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
             options.ui.logEvent(`Rust source saved; Lean projection failed: ${result.projectionError}`);
             return;
           }
-          lastEmbeddedLeanDocument = embeddedLeanDocument;
-          refreshLeanWorkspaceArtifacts(result, leanDocument);
+          refreshLeanWorkspaceArtifacts(result, embeddedLeanDocument);
           options.ui.setDocumentSyncState(uri, "clean");
           options.ui.logEvent(
             extractionFresh
@@ -682,15 +701,14 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
       if (disposed) return;
       options.ui.setDocumentSyncState(uri, authoredRevision === rustAuthoredRevision && currentDocumentText(uri) === source ? "clean" : "dirty");
       if (!receipt.projectionError && authoredRevision === rustAuthoredRevision) {
-        lastEmbeddedLeanDocument = embeddedLeanDocument;
-        refreshLeanWorkspaceArtifacts(receipt, embeddedLeanDocument.doc);
+        refreshLeanWorkspaceArtifacts(receipt, embeddedLeanDocument);
       }
       if (currentUri !== uri) {
         options.ui.setStatus("Ready");
         return;
       }
       const request = rustRuntime.beginRequest("rust-main/regenerate");
-      await options.sessionApi
+      const generated = await options.sessionApi
         .regenerateRustMainDocument({
           diskRevision: rustMainDiskRevision,
           code: source,
@@ -708,12 +726,13 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
           },
         );
       if (disposed) return;
+      recordGeneratedWorkspace(generated, source);
       if (authoredRevision !== rustAuthoredRevision) {
+        options.ui.setStatus("Ready");
         options.ui.logEvent("Generated output belongs to an earlier Rust revision; newer edits are retained.");
         return;
       }
       lastRustMainSourceSent = source;
-      lastEmbeddedLeanDocument = embeddedLeanDocument;
       options.ui.setDocumentSyncState(uri, "clean");
       options.ui.logEvent("Anneal workspace regenerated. Restarting Lean services.");
       options.ui.setExtractionState("Restarting", "pending");
@@ -1233,9 +1252,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
         ? "Regenerate the Anneal workspace from the current Rust source."
         : "Regeneration is only available for manifest-backed Anneal demos.",
     });
-    rustMainBaselineFingerprint = session.rustMainDocumentUri
-      ? embeddedLeanHostFingerprint(session.initialDoc)
-      : null;
+    if (session.rustMainDocumentUri) recordGeneratedWorkspace(session, session.initialDoc);
     options.ui.setDemoContext({
       activeExampleLabel:
         session.availableExamples?.find((example) => example.id === session.activeExampleId)?.label ??
@@ -1253,7 +1270,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     options.ui.setRegenerationAvailable(session.canRegenerate === true);
     options.ui.setRootUri(session.rootUri);
     options.ui.setCurrentDocument(initialUri);
-    syncRustMainExtractionState(session.initialDoc, { logTransition: false });
+    options.ui.setExtractionState("Checking", "pending");
 
     options.ui.setStatus("Connecting to Lean");
     leanRuntime.connecting();
@@ -1354,6 +1371,9 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     options.ui.renderDocumentButtons(session.documents, openDocument);
     if (languageIdForUri(session, initialUri) === "rust") await connectRustGeneration();
     await mountDocument(initialUri, initialDoc);
+    if (languageIdForUri(session, initialUri) !== "rust") {
+      syncRustMainExtractionState(session.initialDoc, { logTransition: false });
+    }
     leanInfoview.updateCursorLocation();
 
     options.ui.setStatus("Ready");

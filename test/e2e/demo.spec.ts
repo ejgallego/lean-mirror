@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
+import { rustEmbeddedLeanHostFingerprint } from "../../demo/externalGeneration.mjs";
 
 function commandAvailable(command: string): boolean {
   return spawnSync(command, ["--version"], { stdio: "ignore" }).status === 0;
@@ -46,6 +47,12 @@ test.beforeEach(async ({ page, request }) => {
     return snapshot;
   });
 });
+
+async function pauseDemoClock(page: Page) {
+  const start = new Date("2026-01-01T00:00:00Z");
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(new Date(start.getTime() + 60_000));
+}
 
 async function clickButtonByText(page: Page, text: string) {
   await page.evaluate((label) => {
@@ -500,7 +507,7 @@ test("demo marks extracted Lean state fresh only when host Rust matches startup 
 
   expect(await page.evaluate(() => window.__leanDemo?.replaceCurrentText("a + b +", "a + b"))).toBe(true);
   await expect(page.locator("#extraction-state")).toHaveText("Fresh");
-  await expect(page.locator("#events")).toContainText("Rust host matches the startup extraction again.");
+  await expect(page.locator("#events")).toContainText("Rust host matches the generated Lean workspace again.");
 
   expect(await page.evaluate(() => window.__leanDemo?.replaceCurrentText("MissingLeanName", "Nat.succ"))).toBe(true);
   await expect(page.locator("#extraction-state")).toHaveText("Fresh");
@@ -1053,8 +1060,7 @@ test("an edit after successful generation survives the delayed restart", async (
   });
   await page.goto("/?mode=rust");
   await expect(statusValue(page, "status")).toHaveText("Ready");
-  await page.clock.install();
-  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 100));
+  await pauseDemoClock(page);
   await page.evaluate(() => {
     window.__leanDemo?.replaceCurrentText("a + b", "a + b + 1");
     document.querySelector<HTMLButtonElement>("#regenerate-workspace")!.click();
@@ -1068,6 +1074,102 @@ test("an edit after successful generation survives the delayed restart", async (
   const disk = await request.get(new URL("/session", saved.url()).href);
   expect((await disk.json()).initialDoc).toContain("a + b + 2");
   expect(await page.evaluate(() => window.__leanDemo?.currentDoc())).toContain("a + b + 2");
+});
+
+test("undoing a generated Rust edit stays stale until Lean reconnects to the recovered workspace", async ({ page, request }) => {
+  let originalProjectionUri!: string;
+  let activeProjectionUri!: string;
+  let generatedFingerprint: string | undefined;
+  const leanOpens: string[] = [];
+  const leanWatchedUris: string[] = [];
+  const generations: string[] = [];
+  let releaseLeanRestart!: () => void;
+  const leanRestart = new Promise<void>(resolve => { releaseLeanRestart = resolve; });
+  let leanConnections = 0;
+  await page.routeWebSocket(/\/lsp$/, route => {
+    const reconnecting = ++leanConnections > 1;
+    const server = route.connectToServer();
+    route.onMessage(async message => {
+      const rpc = JSON.parse(String(message));
+      if (reconnecting && rpc.method === "initialize") await leanRestart;
+      if (rpc.method === "textDocument/didOpen") leanOpens.push(rpc.params.textDocument.uri);
+      if (rpc.method === "workspace/didChangeWatchedFiles") {
+        for (const change of rpc.params.changes) leanWatchedUris.push(change.uri);
+      }
+      server.send(message);
+    });
+  });
+  await page.route("**/session", async route => {
+    const response = await route.fetch();
+    const session = await response.json();
+    originalProjectionUri ??= session.embeddedLeanDocumentUri;
+    activeProjectionUri ??= originalProjectionUri;
+    await route.fulfill({ response, json: {
+      ...session, canRegenerate: true, embeddedLeanDocumentUri: activeProjectionUri,
+      rustMainGeneratedFingerprint: generatedFingerprint,
+    } });
+  });
+  await page.route("**/rust-main", async route => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    await route.fulfill({ response, json: { ...await response.json(), leanDocumentUri: activeProjectionUri } });
+  });
+  await page.route("**/regenerate-rust-main", async route => {
+    const source = route.request().postDataJSON().code as string;
+    generations.push(source);
+    const changed = source.includes("a + b + 1");
+    activeProjectionUri = changed
+      ? originalProjectionUri.replace(/[^/]+$/, "GeneratedB.lean")
+      : originalProjectionUri;
+    generatedFingerprint = rustEmbeddedLeanHostFingerprint(source);
+    const session = await (await request.get(new URL("/session", route.request().url()).href)).json();
+    await route.fulfill({ json: {
+      ...session, canRegenerate: true, embeddedLeanDocumentUri: activeProjectionUri,
+      rustMainGeneratedFingerprint: generatedFingerprint,
+    } });
+  });
+
+  await page.goto("/?mode=rust");
+  await expect(statusValue(page, "status")).toHaveText("Ready");
+  await expect(page.locator("#events")).toContainText("Rust driver saved; Lean snippets refreshed.");
+  await expect.poll(() => leanOpens).toContain(originalProjectionUri);
+  const a = await page.evaluate(() => window.__leanDemo?.currentDoc());
+  await pauseDemoClock(page);
+  const regenerate = page.locator("#regenerate-workspace");
+  expect(await page.evaluate(() => window.__leanDemo?.replaceCurrentText("a + b", "a + b + 1"))).toBe(true);
+  await regenerate.click();
+  await expect(page.locator("#extraction-state")).toHaveText("Restarting");
+  const bProjection = activeProjectionUri;
+  expect(bProjection).not.toBe(originalProjectionUri);
+  const priorOpens = leanOpens.filter(uri => uri === originalProjectionUri).length;
+  expect(await page.evaluate(() => window.__leanDemo?.undo())).toBe(true);
+  const savedA = page.waitForResponse(response => response.url().endsWith("/rust-main") &&
+    response.ok() && response.request().postDataJSON().code === a);
+  await page.clock.runFor(500);
+  expect((await (await savedA).json()).leanDocumentUri).toBe(bProjection);
+  expect(await page.evaluate(() => window.__leanDemo?.currentDoc())).toBe(a);
+  await expect(page.locator("#extraction-state")).toHaveText("Stale");
+  await expect(regenerate).toBeEnabled();
+  expect(leanOpens.filter(uri => uri === originalProjectionUri)).toHaveLength(priorOpens);
+  expect(leanWatchedUris).not.toContain(bProjection);
+
+  await regenerate.click();
+  await expect(page.locator("#extraction-state")).toHaveText("Restarting");
+  await page.clock.runFor(250);
+  await page.clock.resume();
+  try {
+    await expect.poll(() => leanConnections).toBe(2);
+    await expect(page.locator("#extraction-state")).toHaveText("Checking");
+  } finally {
+    releaseLeanRestart();
+  }
+  await expect(statusValue(page, "status")).toHaveText("Ready");
+  await expect.poll(() => leanOpens.filter(uri => uri === originalProjectionUri).length).toBeGreaterThan(priorOpens);
+  await expect(page.locator("#extraction-state")).toHaveText("Fresh");
+  await expect(regenerate).toBeDisabled();
+  expect(generations).toHaveLength(2);
+  expect(generations[1]).toBe(a);
+  expect(await page.evaluate(() => window.__leanDemo?.currentDoc())).toBe(a);
 });
 
 test("Rust startup failure retires Lean before completing the retry", async ({ page }) => {
@@ -1158,8 +1260,7 @@ test("automatic regeneration suppresses a failed source snapshot until the next 
   });
   await page.goto("/?mode=rust");
   await expect(statusValue(page, "status")).toHaveText("Ready");
-  await page.clock.install();
-  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 100));
+  await pauseDemoClock(page);
   await page.locator('#regeneration-mode button[data-mode="auto"]').click();
   const attempts: string[] = [];
   page.on("request", request => {

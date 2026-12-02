@@ -152,13 +152,14 @@ async function handleHttpRequest(req, res) {
     if (prepareError) {
       throw prepareError;
     }
+    const session = await demoWorkspace.readSession(websocketUrls());
     res.writeHead(
       200,
       withCorsHeaders(req, {
         "Content-Type": "application/json; charset=utf-8",
       }),
     );
-    res.end(JSON.stringify(await demoWorkspace.readSession(websocketUrls())));
+    res.end(JSON.stringify(session));
     return;
   }
   if (new URL(req.url, `http://${host}:${port}`).pathname === "/lean-document") {
