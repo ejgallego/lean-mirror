@@ -28,9 +28,9 @@ export interface DemoSessionApi {
   releaseRustSession(key: string): Promise<void>;
   connectWebSocket(url: string, signal?: AbortSignal): Promise<WebSocket>;
   createRustSession(key: string, code: string, signal?: AbortSignal): Promise<RustSession>;
-  fetchDocument(uri: string): Promise<string>;
-  fetchPreparationStatus(): Promise<DemoPreparationStatus>;
-  fetchSession(): Promise<DemoSession>;
+  fetchDocument(uri: string, signal?: AbortSignal): Promise<string>;
+  fetchPreparationStatus(signal?: AbortSignal): Promise<DemoPreparationStatus>;
+  fetchSession(signal?: AbortSignal): Promise<DemoSession>;
   regenerateRustMainDocument(payload: RustMainUpdatePayload): Promise<DemoSession>;
   switchExample(id: string): Promise<void>;
   updateRustDocument(key: string, code: string, version?: number): Promise<void>;
@@ -39,23 +39,23 @@ export interface DemoSessionApi {
 
 export function createDemoSessionApi(apiBase: string): DemoSessionApi {
   return {
-    async fetchSession(): Promise<DemoSession> {
-      const response = await fetch(`${apiBase}${DEMO_ENDPOINTS.session}`);
+    async fetchSession(signal?: AbortSignal): Promise<DemoSession> {
+      const response = await fetch(`${apiBase}${DEMO_ENDPOINTS.session}`, { signal: signal ?? null });
       if (!response.ok) {
         throw new Error(`Session request failed with ${response.status}`);
       }
       return parseDemoSession(await response.json());
     },
-    async fetchDocument(uri: string): Promise<string> {
-      const response = await fetch(documentEndpoint(apiBase, uri));
+    async fetchDocument(uri: string, signal?: AbortSignal): Promise<string> {
+      const response = await fetch(documentEndpoint(apiBase, uri), { signal: signal ?? null });
       if (!response.ok) {
         throw new Error(`Document request failed with ${response.status}`);
       }
       const payload = parseDocumentResponse(await response.json());
       return payload.text;
     },
-    async fetchPreparationStatus(): Promise<DemoPreparationStatus> {
-      const response = await fetch(`${apiBase}${DEMO_ENDPOINTS.status}`);
+    async fetchPreparationStatus(signal?: AbortSignal): Promise<DemoPreparationStatus> {
+      const response = await fetch(`${apiBase}${DEMO_ENDPOINTS.status}`, { signal: signal ?? null });
       if (!response.ok) {
         throw new Error(`Status request failed with ${response.status}`);
       }

@@ -113,7 +113,7 @@ async function registerFakeGeneration(options: {
   await registerAnnealGeneration(info, leanRoot);
 }
 
-async function createSwitchableExternalFixture(): Promise<{ workspace: DemoWorkspace }> {
+async function createSwitchableExternalFixture(identicalSources = false): Promise<{ workspace: DemoWorkspace }> {
   const demoDir = await mkdtemp(join(tmpdir(), "lean-mirror-demo-"));
   tempDirs.push(demoDir);
   const checkoutRoot = join(demoDir, "zerocopy");
@@ -145,7 +145,7 @@ async function createSwitchableExternalFixture(): Promise<{ workspace: DemoWorks
 
   for (const example of examples) {
     const rustPath = join(checkoutRoot, example.rustFile);
-    await writeFile(rustPath, `pub fn ${example.id}() {}\n`, "utf8");
+    await writeFile(rustPath, identicalSources ? "pub fn identical() {}\n" : `pub fn ${example.id}() {}\n`, "utf8");
   }
   for (const example of examples) {
     const rustPath = join(checkoutRoot, example.rustFile);
@@ -378,3 +378,36 @@ it("failed regeneration cannot consume an unknown source revision", async () => 
   expect(corrected.diskRevision).not.toBe(committed.diskRevision);
   expect(await readFile(workspace.paths.rustMainPath,'utf8')).toBe('pub fn corrected() {}\n');
 }, 30000);
+
+it("validates a queued save after an external example switch even when disk hashes match", async () => {
+  const { workspace } = await createSwitchableExternalFixture(true);
+  const urls = { websocketUrl: "ws://lean", rustMainWebsocketUrl: "ws://rust" };
+  const first = await workspace.readSession(urls);
+  const switching = workspace.switchExample("second");
+  const save = workspace.updateRustMainDocument({
+    uri: first.rustMainDocumentUri!,
+    code: "pub fn changed() {}\n",
+    diskRevision: first.rustMainDiskRevision!,
+    revision: 1,
+  });
+  await Promise.all([
+    switching,
+    expect(save).rejects.toMatchObject({ code: "ERR_LEAN_DOCUMENT_CONFLICT" }),
+  ]);
+  const second = await workspace.readSession(urls);
+  expect(second.rustMainDocumentUri).not.toBe(first.rustMainDocumentUri);
+  expect(second.rustMainDiskRevision).toBe(first.rustMainDiskRevision);
+  expect(second.initialDoc).toBe(first.initialDoc);
+  expect(await readFile(new URL(first.rustMainDocumentUri!), "utf8")).toBe(first.initialDoc);
+});
+
+it("reserves Rust workspace slots before allocation and releases them after removal", async () => {
+  const { demoDir } = await createFixture();
+  const workspace = createDemoWorkspace(demoDir, { maxRustBlockSessions: 1 });
+  const first = workspace.createRustBlockSession("first", "fn first() {}");
+  await expect(workspace.createRustBlockSession("second", "fn second() {}"))
+    .rejects.toMatchObject({ code: "ERR_RUST_SESSION_CAPACITY" });
+  await workspace.releaseRustBlockSession((await first).key);
+  const second = await workspace.createRustBlockSession("second", "fn second() {}");
+  await workspace.releaseRustBlockSession(second.key);
+});

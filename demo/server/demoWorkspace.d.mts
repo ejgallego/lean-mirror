@@ -62,6 +62,7 @@ export function createDemoWorkspace(
   demoDir: string,
   options?: {
     cwd?: string;
+    maxRustBlockSessions?: number;
     env?: NodeJS.ProcessEnv;
     onStatusChange?: (status: DemoPreparationStatus) => void;
   },

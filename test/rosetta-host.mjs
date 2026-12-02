@@ -1,12 +1,14 @@
 import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { EventEmitter, once } from "node:events";
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { forwardLspFrames, writeLspFrame } from "../demo/server/lspProcessBridge.mjs";
+import { attachLspProcess, forwardLspFrames, rosettaRelayShutdown, writeLspFrame } from "../demo/server/lspProcessBridge.mjs";
+
+import { createDemoWorkspace } from "../demo/server/demoWorkspace.mjs";
 
 async function until(action, accepts, timeout = 20000) {
   const deadline = Date.now() + timeout;
@@ -131,3 +133,57 @@ for (const method of ['second-open', 'textDocument/didChange', 'textDocument/did
     }
   });
 }
+
+test("relay cancellation during slow analyzer startup reaps both processes and releases the workspace",
+  { timeout: 35000, skip: process.platform === "win32" }, async () => {
+    const parent = await mkdtemp(join(tmpdir(), "lean-mirror-rosetta-startup-"));
+    const workspace = createDemoWorkspace(parent);
+    const allocation = await workspace.createRustBlockSession("slow", "fn slow() {}");
+    const lease = workspace.acquireRustBlockSession(allocation.slug);
+    assert.ok(lease);
+    const root = lease.rootPath;
+    const bin = join(parent, "bin");
+    const pidFile = join(parent, "analyzer.pid");
+    await mkdir(bin);
+    const launcher = join(bin, "rust-analyzer");
+    await writeFile(launcher, `#!/bin/sh\nexec "${process.execPath}" "${join(bin, "slow.cjs")}"\n`, { mode: 0o755 });
+    await writeFile(join(bin, "slow.cjs"), [
+      'const fs = require("node:fs");',
+      'process.on("SIGTERM", () => {});',
+      'fs.writeFileSync(process.env.TEST_ANALYZER_PID, String(process.pid));',
+      'process.stdin.resume();',
+      'setInterval(() => {}, 1000);',
+    ].join("\n"));
+    const child = spawn(process.env.LEAN_DEMO_ROSETTA_BINARY, [root], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TEST_ANALYZER_PID: pidFile },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    const removed = once(child, "close").then(async result => {
+      await lease.release();
+      return result;
+    });
+    const socket = Object.assign(new EventEmitter(), { readyState: 3, close() {} });
+    attachLspProcess(socket, child, rosettaRelayShutdown);
+    const isGone = pid => {
+      try { process.kill(pid, 0); return false; }
+      catch (error) { if (error.code === "ESRCH") return true; throw error; }
+    };
+    let analyzer;
+    try {
+      analyzer = await until(async () => Number(await readFile(pidFile, "utf8").catch(() => "")), Boolean, 5000);
+      socket.emit("close");
+      const [code, signal] = await removed;
+      assert.equal(signal, null, stderr);
+      assert.notEqual(code, 0);
+      assert.match(stderr, /initialize/);
+      assert.equal(isGone(analyzer), true, "analyzer survived facade shutdown");
+      await assert.rejects(access(root), { code: "ENOENT" });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (analyzer && !isGone(analyzer)) process.kill(analyzer, "SIGKILL");
+      await removed;
+      await rm(parent, { recursive: true, force: true });
+    }
+  });

@@ -7,7 +7,7 @@ import { createDemoWorkspace } from "./server/demoWorkspace.mjs";
 import { prepareRosetta } from "./server/rosetta.mjs";
 import { createLeanDocumentStore } from "./server/leanDocuments.mjs";
 import { handleLeanDocumentRequest } from "./server/leanDocumentHttp.mjs";
-import { attachLspProcess, pipeServerStderr } from "./server/lspProcessBridge.mjs";
+import { attachLspProcess, pipeServerStderr, rosettaRelayShutdown } from "./server/lspProcessBridge.mjs";
 import {
   DemoRequestTooLargeError,
   assertSafeDemoBind,
@@ -62,6 +62,7 @@ const lspRelayLimits = {
 };
 const demoWorkspace = createDemoWorkspace(__dirname, {
   cwd: process.cwd(),
+  maxRustBlockSessions: maxLspProcesses,
   env: process.env,
   onStatusChange(status) {
     console.log(`[demo] ${status.message}`);
@@ -347,6 +348,11 @@ async function handleHttpRequest(req, res) {
 
 const httpServer = createServer((req, res) => {
   void handleHttpRequest(req, res).catch((error) => {
+    if (error.code === "ERR_RUST_SESSION_CAPACITY") {
+      res.writeHead(503, withCorsHeaders(req));
+      res.end(error.message);
+      return;
+    }
     if (error.code === "ERR_LEAN_DOCUMENT_CONFLICT") {
       res.writeHead(409, withCorsHeaders(req));
       res.end(error.message);
@@ -445,7 +451,7 @@ httpServer.on("upgrade", (req, socket, head) => {
       const { rootPath } = session;
       try {
         attachSpawnedLsp(connection, rosettaBinary, [rootPath], rootPath, {
-          ...lspRelayLimits, killDelayMs: 2000,
+          ...lspRelayLimits, ...rosettaRelayShutdown,
         }).once("close", () => { void session.release(); });
       } catch (error) {
         void session.release();

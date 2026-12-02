@@ -1040,3 +1040,142 @@ test("failed auto-generation does not suppress a newer authored snapshot", async
   expect(attempts[1]).toContain('a + b + 2');
   await expect(page.locator('#extraction-state')).toHaveText('Generation failed');
 });
+
+test("an edit after successful generation survives the delayed restart", async ({ page, request }) => {
+  await page.route("**/session", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), canRegenerate: true } });
+  });
+  await page.route("**/regenerate-rust-main", async route => {
+    const backend = new URL(route.request().url()).origin;
+    const session = await request.get(backend + "/session");
+    await route.fulfill({ json: await session.json() });
+  });
+  await page.goto("/?mode=rust");
+  await expect(statusValue(page, "status")).toHaveText("Ready");
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 100));
+  await page.evaluate(() => {
+    window.__leanDemo?.replaceCurrentText("a + b", "a + b + 1");
+    document.querySelector<HTMLButtonElement>("#regenerate-workspace")!.click();
+  });
+  await expect(page.locator("#extraction-state")).toHaveText("Restarting");
+  const save = page.waitForResponse(response => response.url().endsWith("/rust-main") &&
+    response.ok() && response.request().postDataJSON().code.includes("a + b + 2"));
+  expect(await page.evaluate(() => window.__leanDemo?.replaceCurrentText("a + b + 1", "a + b + 2"))).toBe(true);
+  await page.clock.runFor(500);
+  const saved = await save;
+  const disk = await request.get(new URL("/session", saved.url()).href);
+  expect((await disk.json()).initialDoc).toContain("a + b + 2");
+  expect(await page.evaluate(() => window.__leanDemo?.currentDoc())).toContain("a + b + 2");
+});
+
+test("Rust startup failure retires Lean before completing the retry", async ({ page }) => {
+  let leanStarts = 0;
+  let leanLive = 0;
+  let rustStarts = 0;
+  page.on("websocket", socket => {
+    if (!socket.url().endsWith("/lsp")) return;
+    leanStarts++;
+    leanLive++;
+    socket.on("close", () => { leanLive--; });
+  });
+  await page.routeWebSocket(/\/rust-main-lsp$/, route => {
+    if (++rustStarts !== 1) {
+      route.connectToServer();
+      return;
+    }
+    route.onMessage(message => {
+      const rpc = JSON.parse(String(message));
+      if (rpc.method === "initialize") {
+        route.send(JSON.stringify({ jsonrpc: "2.0", id: rpc.id,
+          error: { code: -32603, message: "injected Rust startup failure" } }));
+      }
+    });
+  });
+  await page.goto("/?mode=rust");
+  await expect(statusValue(page, "status")).toHaveText("Ready");
+  expect(rustStarts).toBe(2);
+  expect(leanStarts).toBe(2);
+  await expect.poll(() => leanLive).toBe(1);
+});
+
+test("regeneration persists a newer edit when a tab switch abandons generation", async ({ page, request }) => {
+  await page.route("**/session", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), canRegenerate: true } });
+  });
+  let release!: () => void;
+  let committed!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const firstCommitted = new Promise<void>(resolve => { committed = resolve; });
+  await page.route("**/rust-main", async route => {
+    const response = await route.fetch();
+    if (route.request().postDataJSON().code.includes("a + b + 1")) {
+      committed();
+      await held;
+    }
+    await route.fulfill({ response });
+  });
+  let generations = 0;
+  await page.route("**/regenerate-rust-main", route => {
+    generations++;
+    return route.fulfill({ status: 500, body: "unexpected generation after leaving Rust" });
+  });
+  await page.goto("/?mode=rust");
+  await expect(statusValue(page, "status")).toHaveText("Ready");
+  expect(await page.evaluate(() => window.__leanDemo?.replaceCurrentText("a + b", "a + b + 1"))).toBe(true);
+  await firstCommitted;
+  try {
+    await page.evaluate(() => {
+      window.__leanDemo?.replaceCurrentText("a + b + 1", "a + b + 2");
+      document.querySelector<HTMLButtonElement>("#regenerate-workspace")!.click();
+    });
+    await expect(page.locator("#regenerate-workspace")).toHaveText("Regenerating");
+    await page.getByRole("button", { name: "Helper.lean", exact: true }).click();
+    await expect(statusValue(page, "document")).toContainText("Helper.lean");
+    const save = page.waitForResponse(response => response.url().endsWith("/rust-main") &&
+      response.ok() && response.request().postDataJSON().code.includes("a + b + 2"));
+    release();
+    const saved = await save;
+    const disk = await request.get(new URL("/session", saved.url()).href);
+    expect((await disk.json()).initialDoc).toContain("a + b + 2");
+    expect(generations).toBe(0);
+  } finally { release(); }
+});
+
+test("automatic regeneration suppresses a failed source snapshot until the next edit", async ({ page }) => {
+  await page.route("**/session", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), canRegenerate: true } });
+  });
+  await page.route("**/rust-main", route => route.request().postDataJSON().code.includes("a + b +")
+    ? route.fulfill({ status: 409, body: "injected source save conflict" }) : route.continue());
+  let regenerations = 0;
+  await page.route("**/regenerate-rust-main", route => {
+    regenerations++;
+    return route.fulfill({ status: 500 });
+  });
+  await page.goto("/?mode=rust");
+  await expect(statusValue(page, "status")).toHaveText("Ready");
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 100));
+  await page.locator('#regeneration-mode button[data-mode="auto"]').click();
+  const attempts: string[] = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/rust-main")) attempts.push(request.postDataJSON().code);
+  });
+  const edit = (from: string, to: string) => page.evaluate(([from, to]) =>
+    window.__leanDemo?.replaceCurrentText(from!, to!), [from, to]);
+  expect(await edit("a + b", "a + b + 1")).toBe(true);
+  await page.clock.runFor(1500);
+  await expect(page.locator("#extraction-state")).toHaveText("Generation failed");
+  const first = attempts.filter(code => code.includes("a + b + 1")).length;
+  expect(first).toBe(2); // Debounced autosave and the source save in the generation attempt.
+  await page.clock.runFor(6000);
+  expect(attempts.filter(code => code.includes("a + b + 1"))).toHaveLength(first);
+  expect(await edit("a + b + 1", "a + b + 2")).toBe(true);
+  await page.clock.runFor(1500);
+  await expect.poll(() => attempts.filter(code => code.includes("a + b + 2")).length).toBe(2);
+  expect(regenerations).toBe(0);
+});

@@ -78,19 +78,28 @@ export function createDemoWorkspace(demoDir, options = {}) {
     if (!entry) return;
     entry.retired = true;
     if (entry.active) return;
-    clearTimeout(entry.expiry);
-    rustSessions.delete(key);
-    await rustBlockUpdateStates.get(key)?.queue;
-    rustBlockUpdateStates.delete(key);
-    await rm(entry.rootPath, { recursive: true, force: true });
+    if (!entry.releasePromise) {
+      clearTimeout(entry.expiry);
+      entry.releasePromise = (async () => {
+        await rustBlockUpdateStates.get(key)?.queue;
+        await rm(entry.rootPath, { recursive: true, force: true });
+        rustBlockUpdateStates.delete(key);
+        rustSessions.delete(key);
+      })().catch(error => {
+        entry.releasePromise = null;
+        throw error;
+      });
+    }
+    await entry.releasePromise;
   }
   function acquireRustBlockSession(slug) {
     const entry = [...rustSessions.values()].find(entry => entry.slug === slug);
-    if (!entry || entry.retired || entry.active) return null;
+    if (!entry || !entry.expiry || entry.retired || entry.active) return null;
     clearTimeout(entry.expiry);
     entry.active = true;
     return { ...entry, release: async () => { entry.active = false; await releaseRustBlockSession(entry.key); } };
   }
+
   const rustSourceStores = new Map();
   function rustSourceStore() {
     let store = rustSourceStores.get(rustMainPath);
@@ -175,17 +184,22 @@ export function createDemoWorkspace(demoDir, options = {}) {
   }
 
   async function ensureRustBlockWorkspace(key, code) {
-    // A recreated widget owns a new session and version sequence. Late saves
-    // from a retired widget must never target its replacement's workspace.
+    if (rustSessions.size >= (options.maxRustBlockSessions ?? 8)) {
+      const error = new Error("Too many allocated Rust sessions.");
+      error.code = "ERR_RUST_SESSION_CAPACITY";
+      throw error;
+    }
+    // Reserve a slot before any filesystem work. Active sessions and pending
+    // allocations share the same capacity until their workspaces are removed.
     key = `${key}:${randomUUID()}`;
     const { documentPath, rootPath, slug } = rustBlockPaths(key);
-    const crateName = "widget";
-    await mkdir(join(rootPath, "src"), { recursive: true });
-    await writeFile(
-      join(rootPath, "Cargo.toml"),
-      [
+    const entry = { key, slug, rootPath, active: false, retired: false, expiry: null };
+    rustSessions.set(key, entry);
+    try {
+      await mkdir(join(rootPath, "src"), { recursive: true });
+      await writeFile(join(rootPath, "Cargo.toml"), [
         "[package]",
-        `name = "${crateName}"`,
+        'name = "widget"',
         'version = "0.1.0"',
         'edition = "2021"',
         "",
@@ -194,13 +208,16 @@ export function createDemoWorkspace(demoDir, options = {}) {
         "",
         "[dependencies]",
         "",
-      ].join("\n"),
-      "utf8",
-    );
-    await writeFile(documentPath, code, "utf8");
-    const expiry = setTimeout(() => { void releaseRustBlockSession(key); }, 60_000);
-    expiry.unref?.();
-    rustSessions.set(key, { key, slug, rootPath, active: false, retired: false, expiry });
+      ].join("\n"), "utf8");
+      await writeFile(documentPath, code, "utf8");
+    } catch (error) {
+      await releaseRustBlockSession(key);
+      throw error;
+    }
+    entry.expiry = setTimeout(() => {
+      void releaseRustBlockSession(key).catch(error => console.error("Could not remove Rust workspace:", error));
+    }, 60_000);
+    entry.expiry.unref?.();
     return {
       key,
       documentPath,
@@ -248,7 +265,15 @@ export function createDemoWorkspace(demoDir, options = {}) {
     return job;
   }
 
+  function assertRustMainTarget(uri) {
+    if (uri === rustMainUri) return;
+    const error = new Error("Rust document changed; refresh the demo before saving or regenerating.");
+    error.code = "ERR_LEAN_DOCUMENT_CONFLICT";
+    throw error;
+  }
+
   async function refreshRustMainArtifacts(payload) {
+    assertRustMainTarget(payload.uri);
     const saved = await rustSourceStore().save({
       uri: rustMainUri, text: payload.code, revision: payload.diskRevision,
     });
@@ -264,10 +289,13 @@ export function createDemoWorkspace(demoDir, options = {}) {
     };
   }
 
-  function enqueueRustMainUpdate(payload) {
-    const job = rustMainUpdateQueue.then(async () => refreshRustMainArtifacts(payload));
+  function enqueueWorkspaceChange(change) {
+    const job = rustMainUpdateQueue.then(change);
     rustMainUpdateQueue = job.catch(() => {});
     return job;
+  }
+  function enqueueRustMainUpdate(payload) {
+    return enqueueWorkspaceChange(() => refreshRustMainArtifacts(payload));
   }
 
   async function configureExternalWorkspace() {
@@ -430,13 +458,11 @@ export function createDemoWorkspace(demoDir, options = {}) {
   }
 
   function regenerateRustMainDocument(payload, urls) {
-    if (!canRegenerateExternalWorkspace()) {
-      throw new Error("Regeneration is only available for manifest-backed external Anneal demos.");
-    }
-    if (payload.uri !== rustMainUri) {
-      throw new Error("Rust document changed; refresh the demo before regenerating.");
-    }
-    const job = rustMainUpdateQueue.then(async () => {
+    return enqueueWorkspaceChange(async () => {
+      assertRustMainTarget(payload.uri);
+      if (!canRegenerateExternalWorkspace()) {
+        throw new Error("Regeneration is only available for manifest-backed external Anneal demos.");
+      }
       try {
         const committed = await rustSourceStore().read(rustMainUri);
         if (committed.revision !== payload.diskRevision || committed.text !== payload.code) {
@@ -457,8 +483,6 @@ export function createDemoWorkspace(demoDir, options = {}) {
         throw error;
       }
     });
-    rustMainUpdateQueue = job.catch(() => {});
-    return job;
   }
 
   return {
@@ -531,37 +555,39 @@ export function createDemoWorkspace(demoDir, options = {}) {
       return readFile(path, "utf8");
     },
     rustBlockPaths,
-    async switchExample(exampleId) {
-      if (!externalMode || externalExamplePresets.length === 0) {
-        throw new Error("No switchable external examples are configured.");
-      }
-      const nextExample = externalExamplePresets.find((entry) => entry.id === exampleId);
-      if (!nextExample) {
-        throw new Error(`Unknown example: ${exampleId}`);
-      }
-      const previousExampleId = activeExternalExampleId;
-      const failedExampleLabel = nextExample.label;
-      activeExternalExampleId = exampleId;
-      try {
-        await configureExternalWorkspace();
-        await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
-        setPreparationStatus("ready", `${demoDescriptor().activeExampleLabel} ready.`);
-      } catch (error) {
-        activeExternalExampleId = previousExampleId;
+    switchExample(exampleId) {
+      return enqueueWorkspaceChange(async () => {
+        if (!externalMode || externalExamplePresets.length === 0) {
+          throw new Error("No switchable external examples are configured.");
+        }
+        const nextExample = externalExamplePresets.find((entry) => entry.id === exampleId);
+        if (!nextExample) {
+          throw new Error(`Unknown example: ${exampleId}`);
+        }
+        const previousExampleId = activeExternalExampleId;
+        const failedExampleLabel = nextExample.label;
+        activeExternalExampleId = exampleId;
         try {
           await configureExternalWorkspace();
           await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
-        } catch {
-          // Preserve the original switch error; the next explicit prepare/switch will report fresh status.
+          setPreparationStatus("ready", `${demoDescriptor().activeExampleLabel} ready.`);
+        } catch (error) {
+          activeExternalExampleId = previousExampleId;
+          try {
+            await configureExternalWorkspace();
+            await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
+          } catch {
+            // Preserve the original switch error; the next explicit prepare/switch will report fresh status.
+          }
+          setPreparationStatus(
+            "failed",
+            error instanceof Error
+              ? `Failed to prepare ${failedExampleLabel}: ${error.message}`
+              : `Failed to prepare ${failedExampleLabel}.`,
+          );
+          throw error;
         }
-        setPreparationStatus(
-          "failed",
-          error instanceof Error
-            ? `Failed to prepare ${failedExampleLabel}: ${error.message}`
-            : `Failed to prepare ${failedExampleLabel}.`,
-        );
-        throw error;
-      }
+      });
     },
     regenerateRustMainDocument,
     updateRustBlockDocument: enqueueRustBlockDocumentUpdate,

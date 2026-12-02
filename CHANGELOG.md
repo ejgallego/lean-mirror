@@ -95,6 +95,8 @@ provide public-API compatibility guarantees. Normal SemVer compatibility begins 
 
 ### Fixed
 
+- Preserve Rust edits across regeneration, example switches and failed demo startup. Bound outstanding snippet allocations and give Rosetta time to reap its analyzer during startup cancellation.
+
 - Reconnecting cancels pending completions before detaching their editor state, and retired requests carry the LSP cancellation code. The infoview rejects new RPCs while stopped, including while an old client still exists.
 
 - The full demo preserves Rust source and per-file undo history across file switches, reconnects rust-analyzer after transport loss, isolates recreated Rust widget sessions, and rejects conflicting Rust-driver disk saves.

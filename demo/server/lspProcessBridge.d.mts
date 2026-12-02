@@ -19,6 +19,7 @@ export interface GracefulShutdownOptions {
 
 export interface AttachLspProcessOptions {
   killDelayMs?: number;
+  startupKillDelayMs?: number;
   killEscalationMs?: number;
   shutdownExitDelayMs?: number;
   maxQueuedBytes?: number;
@@ -48,6 +49,7 @@ export interface LspChildLike {
   on(event: "error", listener: (error: Error) => void): unknown;
 }
 
+export const rosettaRelayShutdown: Readonly<Pick<AttachLspProcessOptions, "killDelayMs" | "startupKillDelayMs">>;
 export const defaultIgnorableClosePatterns: readonly RegExp[];
 export function createLspProcessState(): LspProcessState;
 export function encodeLspFrame(payload: unknown): Buffer;
