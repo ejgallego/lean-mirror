@@ -125,7 +125,8 @@ describe("lean4", () => {
     await waitFor(() => transport.notifications("textDocument/didOpen").length === 1);
 
     const open = transport.notifications("textDocument/didOpen")[0];
-    const version = (open?.params as { textDocument: { version: number } }).textDocument.version;
+    expect(open).toBeDefined();
+    const version = (open!.params as { textDocument: { version: number } }).textDocument.version;
 
     transport.emitNotification("textDocument/publishDiagnostics", {
       uri: URI,

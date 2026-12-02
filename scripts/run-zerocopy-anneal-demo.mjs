@@ -228,13 +228,9 @@ async function cloneZerocopy(options) {
   } else {
     run("git", ["remote", "add", "origin", options.repo], { cwd: checkout });
   }
-  try {
-    run("git", ["fetch", "--depth=1", "origin", options.ref], { cwd: checkout });
-    run("git", ["checkout", "--detach", "FETCH_HEAD"], { cwd: checkout });
-    return checkout;
-  } catch (error) {
-    throw error;
-  }
+  run("git", ["fetch", "--depth=1", "origin", options.ref], { cwd: checkout });
+  run("git", ["checkout", "--detach", "FETCH_HEAD"], { cwd: checkout });
+  return checkout;
 }
 
 async function ensureZerocopyCheckout(root) {

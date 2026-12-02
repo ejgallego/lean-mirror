@@ -40,7 +40,7 @@ first. Focused tests can still run without every integration prerequisite.
 | Package metadata, exports, or assets | `npm run test:packed`, `npm run pack:check`; use `npm run test:packed:browser` for browser entry changes |
 | Shared editor platform | `npm run check:platform`, `npm run test:platform`, `npm run build:platform`, `npm run test:consumer:verso`; validate the real sibling as described below |
 | VS Code host adapter | `npm run check:vscode`, `npm run test:vscode`, `npm run build:vscode` |
-| Fast inner-loop check (no browsers) | `npm run check:fast` (TS + JS typechecks across root/packages, unit tests, platform/Verso contract, VS Code adapter) |
+| Fast inner-loop check (no browsers) | `npm run check:fast` (lint, TS + JS typechecks across root/packages, unit tests, platform/Verso contract, VS Code adapter) |
 | Integration or release checkpoint | `npm run ci` |
 
 The full command includes type checks, real Lean tests, demo and minimal browser

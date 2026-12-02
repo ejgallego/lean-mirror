@@ -73,6 +73,7 @@ const disallowedPrefixes = [
   "test/",
 ];
 const disallowedFiles = [
+  ".oxlintrc.json",
   "playwright.config.ts",
   "tsconfig.build.json",
   "tsconfig.js.json",
