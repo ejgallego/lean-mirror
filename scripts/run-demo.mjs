@@ -96,9 +96,12 @@ async function fetchBackendStatus() {
   if (!response.ok) {
     return null;
   }
-  /** @type {any} */
-  const status = await response.json();
-  if (!status || typeof status !== "object" || typeof status.message !== "string") {
+  const raw = await response.json();
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const status = /** @type {{ detail?: unknown; message?: unknown; phase?: unknown }} */ (raw);
+  if (typeof status.message !== "string") {
     return null;
   }
   return {

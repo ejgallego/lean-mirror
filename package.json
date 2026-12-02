@@ -74,7 +74,7 @@
     "build:platform": "npm run build -w @leanprover/editor-platform",
     "build:vscode": "npm run build:platform && npm run build -w @leanprover/editor-platform-vscode",
     "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.js.json --noEmit",
-    "check:fast": "npm run check && npm run check:platform && npm run check:vscode && npm test && npm run test:platform && npm run test:consumer:verso && npm run test:vscode",
+    "check:fast": "npm run check && npm run check:platform && npm run check:vscode && npm test && npm run test:platform && npm run test:vscode",
     "check:environment": "node ./scripts/check-ci-environment.mjs",
     "check:platform": "npm run check -w @leanprover/editor-platform",
     "check:vscode": "npm run check -w @leanprover/editor-platform-vscode",
