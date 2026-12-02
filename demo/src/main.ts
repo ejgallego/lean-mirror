@@ -17,6 +17,7 @@ let apiBase = import.meta.env.VITE_LEAN_DEMO_API ?? "http://127.0.0.1:7357";
 const sessionApi = createDemoSessionApi(apiBase);
 let runtime: DemoRuntime | null = null;
 let runToken = 0;
+let boot: AbortController | null = null;
 let stopped = false;
 let lastReconnectMessage: string | null = null;
 let restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -55,22 +56,37 @@ function isTransientReconnectReason(reason: unknown): boolean {
   );
 }
 
+function retireRuntime(): void {
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
+  boot?.abort();
+  boot = null;
+  runtime?.dispose();
+  runtime = null;
+}
+
 async function startDemoLoop() {
   const token = ++runToken;
+  retireRuntime();
   let attempt = 0;
 
   while (!stopped && token === runToken) {
-    runtime?.dispose();
-    runtime = null;
     if (attempt > 0) {
       demoUi.setStatus("Reconnecting");
     }
+    const controller = new AbortController();
+    boot = controller;
     try {
-      runtime = await bootDemoRuntime({
+      const candidate = await bootDemoRuntime({
+        signal: controller.signal,
         editorTheme: demoTheme(),
-        embeddedAdapters: createDemoEmbeddedAdapters(sessionApi),
-        requestRestart(reason) {
-          if (stopped) {
+        embeddedAdapters: createDemoEmbeddedAdapters(sessionApi,
+          new URLSearchParams(location.search).get("mode") === "rust" ? "editor"
+            : new URLSearchParams(location.search).get("view") === "rendered" ? "preview" : "source"),
+        requestRestart(reason, shouldRestart) {
+          if (stopped || token !== runToken || controller.signal.aborted) {
             return;
           }
           if (restartTimer) {
@@ -78,6 +94,7 @@ async function startDemoLoop() {
           }
           restartTimer = setTimeout(() => {
             restartTimer = null;
+            if (stopped || token !== runToken || controller.signal.aborted || shouldRestart?.() === false) return;
             demoUi.logEvent(`Reconnect requested: ${reason}`);
             void startDemoLoop();
           }, 250);
@@ -86,9 +103,16 @@ async function startDemoLoop() {
         switchExample,
         ui: demoUi,
       });
+      if (stopped || token !== runToken || controller.signal.aborted) {
+        candidate.dispose();
+        return;
+      }
+      boot = null;
+      runtime = candidate;
       lastReconnectMessage = null;
       return;
     } catch (error) {
+      if (boot === controller) retireRuntime();
       if (stopped || token !== runToken) {
         return;
       }
@@ -109,13 +133,8 @@ async function switchExample(example: DemoExample): Promise<void> {
     return switchPromise;
   }
   switchPromise = (async () => {
-    if (restartTimer) {
-      clearTimeout(restartTimer);
-      restartTimer = null;
-    }
     runToken += 1;
-    runtime?.dispose();
-    runtime = null;
+    retireRuntime();
     demoUi.setStatus("Switching example");
     demoUi.logEvent(`Switching to ${example.label}`);
     try {
@@ -136,13 +155,8 @@ async function switchExample(example: DemoExample): Promise<void> {
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     stopped = true;
-    if (restartTimer) {
-      clearTimeout(restartTimer);
-      restartTimer = null;
-    }
     runToken += 1;
-    runtime?.dispose();
-    runtime = null;
+    retireRuntime();
   });
 }
 

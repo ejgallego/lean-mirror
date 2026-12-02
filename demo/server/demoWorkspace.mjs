@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -11,7 +12,8 @@ import {
   markAnnealGenerationBuilt,
   registerAnnealGeneration,
 } from "../externalGeneration.mjs";
-import { ensureEmbeddedLeanArtifacts } from "./embeddedLeanDocument.mjs";
+import { ensureEmbeddedLeanArtifacts, buildEmbeddedLeanDocumentFromSource } from "./embeddedLeanDocument.mjs";
+import { createLeanDocumentStore } from "./leanDocuments.mjs";
 import {
   parseExternalAnnealArgs,
   resolveExternalExamplePresets,
@@ -66,10 +68,48 @@ export function createDemoWorkspace(demoDir, options = {}) {
   let embeddedLeanDefaultImports = [];
   let embeddedLeanPreamble = [];
   let embeddedLeanPostamble = [];
+  let rustMainGeneratedFingerprint;
   let allowedDocumentRoots = [];
   let rustMainUpdateQueue = Promise.resolve();
   let preparationStatus = createPreparationStatus("idle", "Waiting to prepare demo workspace.");
   const rustBlockUpdateStates = new Map();
+  const rustSessions = new Map();
+  async function releaseRustBlockSession(key) {
+    const entry = rustSessions.get(key);
+    if (!entry) return;
+    entry.retired = true;
+    if (entry.active) return;
+    if (!entry.releasePromise) {
+      clearTimeout(entry.expiry);
+      entry.releasePromise = (async () => {
+        await rustBlockUpdateStates.get(key)?.queue;
+        await rm(entry.rootPath, { recursive: true, force: true });
+        rustBlockUpdateStates.delete(key);
+        rustSessions.delete(key);
+      })().catch(error => {
+        entry.releasePromise = null;
+        throw error;
+      });
+    }
+    await entry.releasePromise;
+  }
+  function acquireRustBlockSession(slug) {
+    const entry = [...rustSessions.values()].find(entry => entry.slug === slug);
+    if (!entry || !entry.expiry || entry.retired || entry.active) return null;
+    clearTimeout(entry.expiry);
+    entry.active = true;
+    return { ...entry, release: async () => { entry.active = false; await releaseRustBlockSession(entry.key); } };
+  }
+
+  const rustSourceStores = new Map();
+  function rustSourceStore() {
+    let store = rustSourceStores.get(rustMainPath);
+    if (!store) {
+      store = createLeanDocumentStore([rustMainPath]);
+      rustSourceStores.set(rustMainPath, store);
+    }
+    return store;
+  }
 
   function setPreparationStatus(phase, message, detail) {
     preparationStatus = createPreparationStatus(phase, message, detail);
@@ -108,8 +148,8 @@ export function createDemoWorkspace(demoDir, options = {}) {
       activeExampleLabel: "Default workspace",
       demoProject: "Lean 4 + CodeMirror 6",
       demoSummary:
-        "This demo mirrors Lean spec comments embedded in Rust into a hidden Lean file, then checks them through the local Lean LSP while keeping rust-analyzer attached to the host Rust driver.",
-      demoTitle: "Embedded Lean over Rust comments",
+        "A Rust docstring beside its hand-authored Aeneas-style Lean translation and checked proof. This is a static mock-up: Rust edits do not regenerate Lean.",
+      demoTitle: "Rust and Lean: an Aeneas mock-up",
     };
   }
 
@@ -128,6 +168,7 @@ export function createDemoWorkspace(demoDir, options = {}) {
     if (!externalMode) {
       documentMap.set(documentUri, "lean4");
       documentMap.set(helperUri, "lean4");
+      documentMap.set(pathToFileURL(join(defaultWorkspaceDir, "AeneasDemo.lean")).toString(), "lean4");
     }
     documents = [...documentMap.keys()];
     documentLanguageIds = Object.fromEntries(documentMap);
@@ -144,14 +185,22 @@ export function createDemoWorkspace(demoDir, options = {}) {
   }
 
   async function ensureRustBlockWorkspace(key, code) {
+    if (rustSessions.size >= (options.maxRustBlockSessions ?? 8)) {
+      const error = new Error("Too many allocated Rust sessions.");
+      error.code = "ERR_RUST_SESSION_CAPACITY";
+      throw error;
+    }
+    // Reserve a slot before any filesystem work. Active sessions and pending
+    // allocations share the same capacity until their workspaces are removed.
+    key = `${slugify(key).slice(0, 64)}:${randomUUID()}`;
     const { documentPath, rootPath, slug } = rustBlockPaths(key);
-    const crateName = "widget";
-    await mkdir(join(rootPath, "src"), { recursive: true });
-    await writeFile(
-      join(rootPath, "Cargo.toml"),
-      [
+    const entry = { key, slug, rootPath, active: false, retired: false, expiry: null };
+    rustSessions.set(key, entry);
+    try {
+      await mkdir(join(rootPath, "src"), { recursive: true });
+      await writeFile(join(rootPath, "Cargo.toml"), [
         "[package]",
-        `name = "${crateName}"`,
+        'name = "widget"',
         'version = "0.1.0"',
         'edition = "2021"',
         "",
@@ -160,11 +209,18 @@ export function createDemoWorkspace(demoDir, options = {}) {
         "",
         "[dependencies]",
         "",
-      ].join("\n"),
-      "utf8",
-    );
-    await writeFile(documentPath, code, "utf8");
+      ].join("\n"), "utf8");
+      await writeFile(documentPath, code, "utf8");
+    } catch (error) {
+      await releaseRustBlockSession(key);
+      throw error;
+    }
+    entry.expiry = setTimeout(() => {
+      void releaseRustBlockSession(key).catch(error => console.error("Could not remove Rust workspace:", error));
+    }, 60_000);
+    entry.expiry.unref?.();
     return {
+      key,
       documentPath,
       documentUri: pathToFileURL(documentPath).toString(),
       rootPath,
@@ -175,7 +231,7 @@ export function createDemoWorkspace(demoDir, options = {}) {
 
   async function updateRustBlockDocument(key, code) {
     const { documentPath } = rustBlockPaths(key);
-    await writeFile(documentPath, code, "utf8");
+    if (await readFile(documentPath, "utf8") !== code) await writeFile(documentPath, code, "utf8");
   }
 
   function currentEmbeddedLeanContext() {
@@ -190,6 +246,7 @@ export function createDemoWorkspace(demoDir, options = {}) {
   }
 
   function enqueueRustBlockDocumentUpdate(key, code, version) {
+    if (!rustSessions.has(key) || rustSessions.get(key).retired) return false;
     let state = rustBlockUpdateStates.get(key);
     if (!state) {
       state = { latestVersion: -1, queue: Promise.resolve() };
@@ -209,19 +266,37 @@ export function createDemoWorkspace(demoDir, options = {}) {
     return job;
   }
 
+  function assertRustMainTarget(uri) {
+    if (uri === rustMainUri) return;
+    const error = new Error("Rust document changed; refresh the demo before saving or regenerating.");
+    error.code = "ERR_LEAN_DOCUMENT_CONFLICT";
+    throw error;
+  }
+
   async function refreshRustMainArtifacts(payload) {
-    await writeFile(rustMainPath, payload.code, "utf8");
-    await writeFile(embeddedLeanPath, payload.leanDocument, "utf8");
+    assertRustMainTarget(payload.uri);
+    const saved = await rustSourceStore().save({
+      uri: rustMainUri, text: payload.code, revision: payload.diskRevision,
+    });
+    let projectionError;
+    try {
+      await writeFile(embeddedLeanPath, buildEmbeddedLeanDocumentFromSource(payload.code, currentEmbeddedLeanContext()), "utf8");
+    } catch (error) { projectionError = error instanceof Error ? error.message : String(error); }
     return {
+      ...(projectionError ? { projectionError } : {}),
+      diskRevision: saved.revision,
       leanDocumentUri: embeddedLeanUri,
       revision: payload.revision,
     };
   }
 
-  function enqueueRustMainUpdate(payload) {
-    const job = rustMainUpdateQueue.then(async () => refreshRustMainArtifacts(payload));
+  function enqueueWorkspaceOperation(change) {
+    const job = rustMainUpdateQueue.then(change);
     rustMainUpdateQueue = job.catch(() => {});
     return job;
+  }
+  function enqueueRustMainUpdate(payload) {
+    return enqueueWorkspaceOperation(() => refreshRustMainArtifacts(payload));
   }
 
   async function configureExternalWorkspace() {
@@ -273,6 +348,27 @@ export function createDemoWorkspace(demoDir, options = {}) {
       rustMainPath: nextRustMainPath,
     });
 
+    const nextEmbeddedLeanContext = {
+      defaultImports: inferredContext.defaultImports.length > 0
+        ? inferredContext.defaultImports
+        : ["Anneal", "Generated"],
+      externalMode,
+      postamble: inferredContext.postamble,
+      preamble: inferredContext.preamble.length > 0
+        ? inferredContext.preamble
+        : [
+            "set_option linter.dupNamespace false",
+            "set_option linter.unusedVariables false",
+            "open Aeneas Aeneas.Std Result",
+            "noncomputable section",
+            "inject_builtins",
+          ],
+      sourceName: basename(nextRustMainPath),
+      sourcePath: nextRustMainPath,
+    };
+    setPreparationStatus("preparing", "Preparing embedded Lean document.");
+    await ensureEmbeddedLeanArtifacts(nextEmbeddedLeanPath, nextEmbeddedLeanContext);
+
     rustSourceRootDir = nextRustWorkspaceDir;
     rustWorkspaceDir = nextRustAnalyzerDir;
     rustMainPath = nextRustMainPath;
@@ -280,19 +376,10 @@ export function createDemoWorkspace(demoDir, options = {}) {
     embeddedLeanPath = nextEmbeddedLeanPath;
     documentPath = nextEmbeddedLeanPath;
     helperPath = nextEmbeddedLeanPath;
-    embeddedLeanDefaultImports = inferredContext.defaultImports.length > 0
-      ? inferredContext.defaultImports
-      : ["Anneal", "Generated"];
-    embeddedLeanPreamble = inferredContext.preamble.length > 0
-      ? inferredContext.preamble
-      : [
-          "set_option linter.dupNamespace false",
-          "set_option linter.unusedVariables false",
-          "open Aeneas Aeneas.Std Result",
-          "noncomputable section",
-          "inject_builtins",
-        ];
-    embeddedLeanPostamble = inferredContext.postamble;
+    embeddedLeanDefaultImports = nextEmbeddedLeanContext.defaultImports;
+    embeddedLeanPreamble = nextEmbeddedLeanContext.preamble;
+    embeddedLeanPostamble = nextEmbeddedLeanContext.postamble;
+    rustMainGeneratedFingerprint = externalWorkspace.generationInfo?.rustHostFingerprint;
     refreshSessionPaths();
   }
 
@@ -355,7 +442,8 @@ export function createDemoWorkspace(demoDir, options = {}) {
   }
 
   async function readSessionPayload({ websocketUrl, rustMainWebsocketUrl }) {
-    const initialDoc = await readFile(rustMainPath, "utf8");
+    const snapshot = await rustSourceStore().read(rustMainUri);
+    const initialDoc = snapshot.text;
     const descriptor = demoDescriptor();
     return {
       activeExampleId: descriptor.activeExampleId,
@@ -376,24 +464,28 @@ export function createDemoWorkspace(demoDir, options = {}) {
       initialDoc,
       rustRootUri,
       rustMainDocumentUri: rustMainUri,
+      rustMainDiskRevision: snapshot.revision,
+      rustMainGeneratedFingerprint,
       rustMainWebsocketUrl,
       websocketUrl,
     };
   }
 
   function regenerateRustMainDocument(payload, urls) {
-    if (!canRegenerateExternalWorkspace()) {
-      throw new Error("Regeneration is only available for manifest-backed external Anneal demos.");
-    }
-    if (payload.uri !== rustMainUri) {
-      throw new Error("Rust document changed; refresh the demo before regenerating.");
-    }
-    const job = rustMainUpdateQueue.then(async () => {
+    return enqueueWorkspaceOperation(async () => {
+      assertRustMainTarget(payload.uri);
+      if (!canRegenerateExternalWorkspace()) {
+        throw new Error("Regeneration is only available for manifest-backed external Anneal demos.");
+      }
       try {
-        setPreparationStatus("preparing", "Saving Rust source before regeneration.");
-        await writeFile(rustMainPath, payload.code, "utf8");
+        const committed = await rustSourceStore().read(rustMainUri);
+        if (committed.revision !== payload.diskRevision || committed.text !== payload.code) {
+          const error = new Error("Regeneration requires an acknowledged source snapshot. Save the source first.");
+          error.code = "ERR_LEAN_DOCUMENT_CONFLICT";
+          throw error;
+        }
+        setPreparationStatus("preparing", "Generating from the acknowledged Rust source.");
         await configureExternalWorkspace();
-        await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
         setPreparationStatus("ready", "Demo workspace ready.");
         return readSessionPayload(urls);
       } catch (error) {
@@ -404,8 +496,6 @@ export function createDemoWorkspace(demoDir, options = {}) {
         throw error;
       }
     });
-    rustMainUpdateQueue = job.catch(() => {});
-    return job;
   }
 
   return {
@@ -447,9 +537,12 @@ export function createDemoWorkspace(demoDir, options = {}) {
       try {
         setPreparationStatus("preparing", "Checking demo prerequisites.");
         await ensureDemoPrerequisites({ leanOnly: env.LEAN_DEMO_LEAN_ONLY === "1" });
-        await configureExternalWorkspace();
-        setPreparationStatus("preparing", "Preparing embedded Lean document.");
-        await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
+        if (externalMode) {
+          await configureExternalWorkspace();
+        } else {
+          setPreparationStatus("preparing", "Preparing embedded Lean document.");
+          await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
+        }
         setPreparationStatus("preparing", "Checking local demo artifacts.");
         await ensureDemoArtifacts(workspaceDir, { externalMode });
         setPreparationStatus("ready", "Demo workspace ready.");
@@ -461,11 +554,15 @@ export function createDemoWorkspace(demoDir, options = {}) {
         throw error;
       }
     },
-    readSession: readSessionPayload,
+    readSession(urls) {
+      return enqueueWorkspaceOperation(() => readSessionPayload(urls));
+    },
     readPreparationStatus() {
       return preparationStatus;
     },
     createRustBlockSession: ensureRustBlockWorkspace,
+    releaseRustBlockSession,
+    acquireRustBlockSession,
     async readDocument(uri) {
       const path = fileURLToPath(uri);
       if (!allowedDocumentRoots.some((root) => path === root || path.startsWith(`${root}/`))) {
@@ -476,37 +573,37 @@ export function createDemoWorkspace(demoDir, options = {}) {
       return readFile(path, "utf8");
     },
     rustBlockPaths,
-    async switchExample(exampleId) {
-      if (!externalMode || externalExamplePresets.length === 0) {
-        throw new Error("No switchable external examples are configured.");
-      }
-      const nextExample = externalExamplePresets.find((entry) => entry.id === exampleId);
-      if (!nextExample) {
-        throw new Error(`Unknown example: ${exampleId}`);
-      }
-      const previousExampleId = activeExternalExampleId;
-      const failedExampleLabel = nextExample.label;
-      activeExternalExampleId = exampleId;
-      try {
-        await configureExternalWorkspace();
-        await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
-        setPreparationStatus("ready", `${demoDescriptor().activeExampleLabel} ready.`);
-      } catch (error) {
-        activeExternalExampleId = previousExampleId;
+    switchExample(exampleId) {
+      return enqueueWorkspaceOperation(async () => {
+        if (!externalMode || externalExamplePresets.length === 0) {
+          throw new Error("No switchable external examples are configured.");
+        }
+        const nextExample = externalExamplePresets.find((entry) => entry.id === exampleId);
+        if (!nextExample) {
+          throw new Error(`Unknown example: ${exampleId}`);
+        }
+        const previousExampleId = activeExternalExampleId;
+        const failedExampleLabel = nextExample.label;
+        activeExternalExampleId = exampleId;
         try {
           await configureExternalWorkspace();
-          await ensureEmbeddedLeanArtifacts(embeddedLeanPath, currentEmbeddedLeanContext());
-        } catch {
-          // Preserve the original switch error; the next explicit prepare/switch will report fresh status.
+          setPreparationStatus("ready", `${demoDescriptor().activeExampleLabel} ready.`);
+        } catch (error) {
+          activeExternalExampleId = previousExampleId;
+          try {
+            await configureExternalWorkspace();
+          } catch {
+            // Preserve the original switch error; the next explicit prepare/switch will report fresh status.
+          }
+          setPreparationStatus(
+            "failed",
+            error instanceof Error
+              ? `Failed to prepare ${failedExampleLabel}: ${error.message}`
+              : `Failed to prepare ${failedExampleLabel}.`,
+          );
+          throw error;
         }
-        setPreparationStatus(
-          "failed",
-          error instanceof Error
-            ? `Failed to prepare ${failedExampleLabel}: ${error.message}`
-            : `Failed to prepare ${failedExampleLabel}.`,
-        );
-        throw error;
-      }
+      });
     },
     regenerateRustMainDocument,
     updateRustBlockDocument: enqueueRustBlockDocumentUpdate,
@@ -583,12 +680,12 @@ async function ensureCommandAvailable(command, args, installHint) {
 }
 
 async function ensureDemoPrerequisites({ leanOnly = false } = {}) {
-  await ensureCommandAvailable("lake", ["--version"], "Install Lean through elan and ensure lake is on PATH.");
+  await ensureCommandAvailable("lake", ["--version"], "Install elan, ensure lake is on PATH, then run `npm run demo:setup`.");
   if (leanOnly) return;
   await ensureCommandAvailable(
     "rust-analyzer",
     ["--version"],
-    "Install it with `rustup component add rust-analyzer` and ensure it is on PATH.",
+    "Run `npm run demo:setup` to install the pinned Rust toolchain and its language-server components.",
   );
 }
 
@@ -596,7 +693,7 @@ async function ensureDemoArtifacts(workspaceDir, { externalMode }) {
   if (externalMode) {
     return;
   }
-  const result = await runCommand("lake", ["build", "Helper"], {
+  const result = await runCommand("lake", ["build"], {
     cwd: workspaceDir,
   });
   if (result.status !== 0) {

@@ -10,6 +10,7 @@ test-results/
 demo/workspace/*.olean
 demo/workspace/.lake/
 demo/workspace/lake-manifest.json
+demo/rosetta/.lake/
 demo/rust-blocks/
 .demo-cache/
 

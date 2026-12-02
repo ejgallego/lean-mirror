@@ -15,5 +15,8 @@ related font code is distributed under the MIT license:
 - https://creativecommons.org/licenses/by/4.0/
 - https://opensource.org/license/mit
 
-These notices apply only to the copied infoview stylesheet and font. The
-`codemirror-lean4-lsp` source code remains under the repository's MIT license.
+The experimental demo uses Rosetta as a pinned Lake dependency. Rosetta is
+copyright Lean FRO LLC and distributed under Apache-2.0. Its source and license
+are available in the [upstream repository](https://github.com/ejgallego/rosetta).
+
+The remaining `codemirror-lean4-lsp` source code is under this repository's MIT license.

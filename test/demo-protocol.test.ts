@@ -29,10 +29,12 @@ describe("demo protocol", () => {
         updatedAt: "2026-05-26T00:00:00.000Z",
       },
       rustMainDocumentUri: "file:///workspace/Main.rs",
+      rustMainGeneratedFingerprint: "fn main() {}\n",
       rustMainWebsocketUrl: "ws://127.0.0.1:7357/rust-main-lsp",
       websocketUrl: "ws://127.0.0.1:7357/lsp",
     });
 
+    expect(session.rustMainGeneratedFingerprint).toBe("fn main() {}\n");
     expect(session.documents).toEqual(["file:///workspace/Main.rs"]);
     expect(session.documentLanguageIds).toEqual({
       "file:///workspace/Main.rs": "rust",
@@ -50,8 +52,9 @@ describe("demo protocol", () => {
       key: "block",
       code: "fn main() {}",
     });
-    expect(parseRustSession({ documentUri: "file:///tmp/lib.rs", rootUri: "file:///tmp", websocketUrl: "ws://x" }))
+    expect(parseRustSession({ key: "session", documentUri: "file:///tmp/lib.rs", rootUri: "file:///tmp", websocketUrl: "ws://x" }))
       .toEqual({
+        key: "session",
         documentUri: "file:///tmp/lib.rs",
         rootUri: "file:///tmp",
         websocketUrl: "ws://x",
@@ -62,18 +65,21 @@ describe("demo protocol", () => {
       version: 2,
     });
     expect(parseRustMainUpdateRequest({
+      diskRevision: "disk",
       code: "fn changed() {}",
-      leanDocument: "#check Nat",
+
       revision: 4,
       uri: "file:///workspace/Main.rs",
     })).toEqual({
+      diskRevision: "disk",
       code: "fn changed() {}",
-      leanDocument: "#check Nat",
+
       revision: 4,
       uri: "file:///workspace/Main.rs",
     });
-    expect(parseRustMainUpdateResult({ leanDocumentUri: "file:///workspace/RustSnippets.lean", revision: 4 }))
+    expect(parseRustMainUpdateResult({ diskRevision: "disk", leanDocumentUri: "file:///workspace/RustSnippets.lean", revision: 4 }))
       .toEqual({
+        diskRevision: "disk",
         leanDocumentUri: "file:///workspace/RustSnippets.lean",
         revision: 4,
       });
@@ -83,7 +89,7 @@ describe("demo protocol", () => {
     expect(() => parseDemoSession({ rootUri: "file:///workspace" })).toThrow(/documentUri/);
     expect(() => parseUpdateRustDocumentRequest({ key: "block", code: "new", version: Number.NaN }))
       .toThrow(/version/);
-    expect(() => parseRustMainUpdateResult({ leanDocumentUri: "file:///workspace/RustSnippets.lean", revision: "4" }))
+    expect(() => parseRustMainUpdateResult({ diskRevision: "disk", leanDocumentUri: "file:///workspace/RustSnippets.lean", revision: "4" }))
       .toThrow(/revision/);
   });
 

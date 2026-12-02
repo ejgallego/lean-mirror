@@ -1,6 +1,11 @@
 const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
 
+// The facade owns an analyzer in a distinct process group. During startup it
+// cannot read EOF until Client.start finishes its 20s initialize and cleanup.
+// Let it keep that ownership instead of signaling the facade after only 2s.
+export const rosettaRelayShutdown = { killDelayMs: 2000, startupKillDelayMs: 26000 };
+
 export const defaultIgnorableClosePatterns = [
   /Watchdog error: Cannot read LSP (?:message|notification): Stream was closed/,
   /client exited without proper shutdown sequence/,
@@ -205,6 +210,7 @@ export function requestGracefulShutdown(
 export function attachLspProcess(socket, child, {
   killDelayMs = 120,
   killEscalationMs = 500,
+  startupKillDelayMs = 0,
   shutdownExitDelayMs = 25,
   maxQueuedBytes = 8 * 1024 * 1024,
   maxHeaderBytes = 8192,
@@ -212,6 +218,7 @@ export function attachLspProcess(socket, child, {
   onError = (error) => console.error("[demo] LSP session failed:", error.message),
   state = createLspProcessState(),
 } = {}) {
+  const startupDeadline = performance.now() + startupKillDelayMs;
   let shuttingDown = false;
   let exited = false;
   let blocked = false;
@@ -231,11 +238,13 @@ export function attachLspProcess(socket, child, {
     incoming.length = outgoing.length = 0;
     incomingBytes = outgoingBytes = 0;
     child.stdin.off("drain", drain);
+    child.stdout.resume();
     if (!exited) {
+      const graceMs = Math.max(killDelayMs, startupDeadline - performance.now());
       requestGracefulShutdown(child, state, { exitDelayMs: shutdownExitDelayMs });
       if (!state.initialized) child.stdin.end();
-      terminateTimer = setTimeout(() => { if (!exited) child.kill("SIGTERM"); }, killDelayMs);
-      killTimer = setTimeout(() => { if (!exited) child.kill("SIGKILL"); }, killDelayMs + killEscalationMs);
+      terminateTimer = setTimeout(() => { if (!exited) child.kill("SIGTERM"); }, graceMs);
+      killTimer = setTimeout(() => { if (!exited) child.kill("SIGKILL"); }, graceMs + killEscalationMs);
     }
     if (socket.readyState === SOCKET_OPEN || socket.readyState === SOCKET_CONNECTING) socket.close();
   }

@@ -13,6 +13,7 @@ import {
   type RustMainUpdateResult,
   type RustSession,
 } from "../shared/demoProtocol.mjs";
+import { waitForWebSocketOpen } from "codemirror-lean4-lsp";
 
 export type {
   DemoExample,
@@ -24,11 +25,12 @@ export type {
 export type RustMainUpdatePayload = RustMainUpdateRequest;
 
 export interface DemoSessionApi {
-  connectWebSocket(url: string): Promise<WebSocket>;
-  createRustSession(key: string, code: string): Promise<RustSession>;
-  fetchDocument(uri: string): Promise<string>;
-  fetchPreparationStatus(): Promise<DemoPreparationStatus>;
-  fetchSession(): Promise<DemoSession>;
+  releaseRustSession(key: string): Promise<void>;
+  connectWebSocket(url: string, signal?: AbortSignal): Promise<WebSocket>;
+  createRustSession(key: string, code: string, signal?: AbortSignal): Promise<RustSession>;
+  fetchDocument(uri: string, signal?: AbortSignal): Promise<string>;
+  fetchPreparationStatus(signal?: AbortSignal): Promise<DemoPreparationStatus>;
+  fetchSession(signal?: AbortSignal): Promise<DemoSession>;
   regenerateRustMainDocument(payload: RustMainUpdatePayload): Promise<DemoSession>;
   switchExample(id: string): Promise<void>;
   updateRustDocument(key: string, code: string, version?: number): Promise<void>;
@@ -37,23 +39,23 @@ export interface DemoSessionApi {
 
 export function createDemoSessionApi(apiBase: string): DemoSessionApi {
   return {
-    async fetchSession(): Promise<DemoSession> {
-      const response = await fetch(`${apiBase}${DEMO_ENDPOINTS.session}`);
+    async fetchSession(signal?: AbortSignal): Promise<DemoSession> {
+      const response = await fetch(`${apiBase}${DEMO_ENDPOINTS.session}`, { signal: signal ?? null });
       if (!response.ok) {
         throw new Error(`Session request failed with ${response.status}`);
       }
       return parseDemoSession(await response.json());
     },
-    async fetchDocument(uri: string): Promise<string> {
-      const response = await fetch(documentEndpoint(apiBase, uri));
+    async fetchDocument(uri: string, signal?: AbortSignal): Promise<string> {
+      const response = await fetch(documentEndpoint(apiBase, uri), { signal: signal ?? null });
       if (!response.ok) {
         throw new Error(`Document request failed with ${response.status}`);
       }
       const payload = parseDocumentResponse(await response.json());
       return payload.text;
     },
-    async fetchPreparationStatus(): Promise<DemoPreparationStatus> {
-      const response = await fetch(`${apiBase}${DEMO_ENDPOINTS.status}`);
+    async fetchPreparationStatus(signal?: AbortSignal): Promise<DemoPreparationStatus> {
+      const response = await fetch(`${apiBase}${DEMO_ENDPOINTS.status}`, { signal: signal ?? null });
       if (!response.ok) {
         throw new Error(`Status request failed with ${response.status}`);
       }
@@ -72,8 +74,12 @@ export function createDemoSessionApi(apiBase: string): DemoSessionApi {
         throw new Error(message || `Example switch failed with ${response.status}`);
       }
     },
-    async createRustSession(key: string, code: string): Promise<RustSession> {
+    async releaseRustSession(key) {
+      await fetch(`${apiBase}${DEMO_ENDPOINTS.rustSession}?key=${encodeURIComponent(key)}`, { method: "DELETE", keepalive: true });
+    },
+    async createRustSession(key: string, code: string, signal?: AbortSignal): Promise<RustSession> {
       const response = await fetch(`${apiBase}${DEMO_ENDPOINTS.rustSession}`, {
+        ...(signal ? { signal } : {}),
         body: JSON.stringify({ code, key }),
         headers: {
           "Content-Type": "application/json",
@@ -106,7 +112,7 @@ export function createDemoSessionApi(apiBase: string): DemoSessionApi {
         method: "POST",
       });
       if (!response.ok) {
-        throw new Error(`Rust main update failed with ${response.status}`);
+        throw new Error(await response.text() || `Rust main update failed with ${response.status}`);
       }
       return parseRustMainUpdateResult(await response.json());
     },
@@ -124,16 +130,14 @@ export function createDemoSessionApi(apiBase: string): DemoSessionApi {
       }
       return parseDemoSession(await response.json());
     },
-    async connectWebSocket(url: string): Promise<WebSocket> {
+    async connectWebSocket(url: string, signal?: AbortSignal): Promise<WebSocket> {
       const socket = new WebSocket(url);
-      await new Promise<void>((resolve, reject) => {
-        socket.addEventListener("open", () => resolve(), { once: true });
-        socket.addEventListener(
-          "error",
-          () => reject(new Error("WebSocket connection failed.")),
-          { once: true },
-        );
-      });
+      const close = () => socket.close();
+      signal?.addEventListener("abort", close, { once: true });
+      if (signal?.aborted) close();
+      try { await waitForWebSocketOpen(socket); }
+      catch (error) { socket.close(); throw error; }
+      finally { signal?.removeEventListener("abort", close); }
       return socket;
     },
   };

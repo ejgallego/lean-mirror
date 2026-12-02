@@ -1,0 +1,11 @@
+name = "lean_mirror_rosetta_host"
+defaultTargets = ["rosetta-bridge"]
+
+[[require]]
+name = "rosetta"
+git = "https://github.com/ejgallego/rosetta.git"
+rev = "b337f229799404683d3c413b0231c29479a4c684"
+
+[[lean_exe]]
+name = "rosetta-bridge"
+root = "RosettaBridge"

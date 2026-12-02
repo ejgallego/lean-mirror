@@ -1,4 +1,5 @@
-import { EditorState, type Extension } from "@codemirror/state";
+import { ConnectionScope } from "./connectionScope.js";
+import { Compartment, EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { redo, undo } from "@codemirror/commands";
 import { rust } from "@codemirror/lang-rust";
@@ -40,6 +41,7 @@ import {
   type EmbeddedLeanDocument,
 } from "./embeddedLean.js";
 import { createEmbeddedEditorShell, type ActiveEmbeddedEditor } from "./embeddedEditorShell.js";
+import { filterLeanHovers, rustPositionAt } from "./rustSourceHover.js";
 import type { AnyEmbeddedBlockEditorAdapter } from "./embeddedBlocks.js";
 import {
   createEmbeddedLeanLspFeatures,
@@ -63,7 +65,8 @@ const preparationPollDelayMs = 500;
 export interface DemoRuntimeOptions {
   editorTheme: Extension;
   embeddedAdapters: readonly AnyEmbeddedBlockEditorAdapter[];
-  requestRestart(reason: string): void;
+  requestRestart(reason: string, shouldRestart?: () => boolean): void;
+  signal: AbortSignal;
   sessionApi: DemoSessionApi;
   switchExample(example: DemoExample): Promise<void>;
   ui: DemoUi;
@@ -74,9 +77,12 @@ export interface DemoRuntime {
 }
 
 export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<DemoRuntime> {
+  const documentStates = new Map<string, EditorState>();
+  const rustBinding = new Compartment();
   let currentView: EditorView | null = null;
   let currentLanguageId: string | null = null;
   let currentUri: string | null = null;
+  let activationRevision = 0;
   let workspace: LeanWorkspace | null = null;
   let client: LSPClient | null = null;
   let leanSessionOwner: LeanEditorSession | null = null;
@@ -87,6 +93,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
   let rustSocket: WebSocket | null = null;
   let detachLeanSocketListeners: (() => void) | null = null;
   let leanReconnectPromise: Promise<void> | null = null;
+  let rustReconnectPromise: Promise<void> | null = null;
   let disposed = false;
   let embeddedLeanDiagnosticTimer: ReturnType<typeof setTimeout> | null = null;
   let rustMainDiagnosticTimer: ReturnType<typeof setTimeout> | null = null;
@@ -95,11 +102,13 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
   let rustMainPersistTimer: ReturnType<typeof setTimeout> | null = null;
   let rustMainAutoRegenerateTimer: ReturnType<typeof setTimeout> | null = null;
   let rustMainRevision = 0;
+  let rustAuthoredRevision = 0;
+  let rustMainDiskRevision = "";
   let rustMainQueue = Promise.resolve();
   let lastEmbeddedLeanDocument: EmbeddedLeanDocument | null = null;
   let lastRustMainSourceSent: string | null = null;
   let leanInitializeResult: lsp.InitializeResult | null = null;
-  let rustMainBaselineFingerprint: string | null = null;
+  let generatedLeanWorkspace: { uri: string | undefined; rustFingerprint: string } | null = null;
   let rustMainExtractionFresh: boolean | null = null;
   let rustMainRegenerationInFlight = false;
   let regenerationMode = loadRegenerationMode();
@@ -199,9 +208,27 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     return session.documentLanguageIds?.[uri] ?? (uri.endsWith(".rs") ? "rust" : "lean4");
   }
 
+  function recordGeneratedWorkspace(generated: DemoSession, source: string): void {
+    generatedLeanWorkspace = {
+      uri: generated.embeddedLeanDocumentUri,
+      rustFingerprint: generated.rustMainGeneratedFingerprint ?? embeddedLeanHostFingerprint(source),
+    };
+    const boundUri = session.embeddedLeanDocumentUri;
+    if (generatedLeanWorkspace.uri !== boundUri) {
+      // The old Lean session cannot check the projection now written by the backend.
+      lastEmbeddedLeanDocument = null;
+      embeddedLeanDiagnosticGate.beginEdit();
+      embeddedEditors.setDiagnostics("lean", new Map());
+      if (boundUri) options.ui.setDocumentDiagnostics(boundUri, []);
+    }
+  }
+
   function refreshLeanWorkspaceArtifacts(result: {
     leanDocumentUri: string;
-  }, leanDocument: string): void {
+  }, document: EmbeddedLeanDocument): void {
+    if (result.leanDocumentUri !== session.embeddedLeanDocumentUri) return;
+    lastEmbeddedLeanDocument = document;
+    const leanDocument = document.doc;
     const leanFile = workspace?.getFile(result.leanDocumentUri);
     if (leanFile) {
       embeddedLeanDiagnosticGate.beginEdit();
@@ -437,6 +464,11 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
   }
 
   function setRegenerateControlState(): void {
+    const staticMockup = currentLanguageId === "lean4" && !session.canRegenerate;
+    if (staticMockup) options.ui.setExtractionState("Static mock-up", "pending");
+    else if (rustMainExtractionFresh !== null && !rustMainRegenerationInFlight) {
+      options.ui.setExtractionState(rustMainExtractionFresh ? "Fresh" : "Stale", rustMainExtractionFresh ? "fresh" : "stale");
+    }
     const canRegenerate = canRegenerateCurrentRust();
     const autoQueued = Boolean(rustMainAutoRegenerateTimer);
     const enabled = regenerationMode === "manual" && canRegenerate;
@@ -449,7 +481,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
       busy: rustMainRegenerationInFlight,
       enabled,
       label,
-      title: session.canRegenerate
+      title: staticMockup ? "Rust and Lean are paired by hand in this static mock-up." : session.canRegenerate
         ? "Regenerate the Anneal workspace from the current Rust source."
         : "Regeneration is only available for manifest-backed Anneal demos.",
     });
@@ -514,13 +546,14 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
       setRegenerateControlState();
       return true;
     }
-    if (rustMainBaselineFingerprint === null) {
+    if (!generatedLeanWorkspace) {
       options.ui.setExtractionState("Checking", "pending");
       rustMainExtractionFresh = null;
       setRegenerateControlState();
       return true;
     }
-    const fresh = embeddedLeanHostFingerprint(source) === rustMainBaselineFingerprint;
+    const workspaceMatches = generatedLeanWorkspace.uri === session.embeddedLeanDocumentUri;
+    const fresh = workspaceMatches && embeddedLeanHostFingerprint(source) === generatedLeanWorkspace.rustFingerprint;
     const previousFresh = rustMainExtractionFresh;
     rustMainExtractionFresh = fresh;
     options.ui.setExtractionState(fresh ? "Fresh" : "Stale", fresh ? "fresh" : "stale");
@@ -533,8 +566,10 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     if (config.logTransition !== false && fresh !== previousFresh) {
       options.ui.logEvent(
         fresh
-          ? "Rust host matches the startup extraction again."
-          : "Rust changed outside embedded Lean blocks; generated Lean is stale until regeneration.",
+          ? "Rust host matches the generated Lean workspace again."
+          : workspaceMatches
+            ? "Rust changed outside embedded Lean blocks; generated Lean is stale until regeneration."
+            : "Lean is still connected to an earlier workspace. Regenerate to reconnect.",
       );
     }
     return fresh;
@@ -554,10 +589,8 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     if (uri !== session.rustMainDocumentUri) {
       return;
     }
+    const authoredRevision = rustAuthoredRevision;
     const extractionFresh = syncRustMainExtractionState(source);
-    if (source === lastRustMainSourceSent) {
-      return;
-    }
     if (rustMainPersistTimer) {
       clearTimeout(rustMainPersistTimer);
     }
@@ -570,7 +603,6 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
         postamble: session.embeddedLeanPostamble ?? [],
         sourceName: uri.split("/").at(-1) ?? "Main.rs",
       });
-      const leanDocument = embeddedLeanDocument.doc;
       rustMainQueue = rustMainQueue
         .then(async () => {
           if (disposed || revision !== rustMainRevision) {
@@ -579,20 +611,26 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
           const result = await rustRuntime.trackRequest(
             "rust-main/update",
             () => options.sessionApi.updateRustMainDocument({
+              diskRevision: rustMainDiskRevision,
               code: source,
-              leanDocument,
               revision,
               uri,
             }),
           );
-          if (disposed || result.stale || revision !== rustMainRevision) {
+          rustMainDiskRevision = result.diskRevision;
+          if (disposed || result.stale || revision !== rustMainRevision || authoredRevision !== rustAuthoredRevision) {
             return;
           }
           lastRustMainSourceSent = source;
           // Cargo checks run on didSave, rather than ordinary document changes.
           notifyRustMainSaved();
-          lastEmbeddedLeanDocument = embeddedLeanDocument;
-          refreshLeanWorkspaceArtifacts(result, leanDocument);
+          if (result.projectionError) {
+            options.ui.setDocumentSyncState(uri, "clean");
+            options.ui.setExtractionState("Projection failed", "stale");
+            options.ui.logEvent(`Rust source saved; Lean projection failed: ${result.projectionError}`);
+            return;
+          }
+          refreshLeanWorkspaceArtifacts(result, embeddedLeanDocument);
           options.ui.setDocumentSyncState(uri, "clean");
           options.ui.logEvent(
             extractionFresh
@@ -638,11 +676,16 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     setRegenerateControlState();
 
     let restartRequested = false;
+    let committedSource: { source: string; authoredRevision: number } | null = null;
+    let generationFailed = false;
+    let attemptedSource: string | null = null;
     const job = rustMainQueue.then(async () => {
-      if (disposed || !currentView || currentUri !== uri) {
-        return;
-      }
-      const source = currentView.state.doc.toString();
+      if (disposed) return;
+      // The cancelled debounce is replaced by this save even if the user
+      // switches tabs while an earlier save is still in flight.
+      const source = currentDocumentText(uri);
+      if (source === undefined) return;
+      attemptedSource = source;
       const revision = ++rustMainRevision;
       const embeddedLeanDocument = buildEmbeddedLeanDocument(source, {
         defaultImports: session.embeddedLeanDefaultImports ?? [],
@@ -650,11 +693,25 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
         postamble: session.embeddedLeanPostamble ?? [],
         sourceName: uri.split("/").at(-1) ?? "Main.rs",
       });
+      const authoredRevision = rustAuthoredRevision;
+      const receipt = await options.sessionApi.updateRustMainDocument({ diskRevision: rustMainDiskRevision, code: source, revision, uri });
+      rustMainDiskRevision = receipt.diskRevision;
+      committedSource = { source, authoredRevision };
+      lastRustMainSourceSent = source;
+      if (disposed) return;
+      options.ui.setDocumentSyncState(uri, authoredRevision === rustAuthoredRevision && currentDocumentText(uri) === source ? "clean" : "dirty");
+      if (!receipt.projectionError && authoredRevision === rustAuthoredRevision) {
+        refreshLeanWorkspaceArtifacts(receipt, embeddedLeanDocument);
+      }
+      if (currentUri !== uri) {
+        options.ui.setStatus("Ready");
+        return;
+      }
       const request = rustRuntime.beginRequest("rust-main/regenerate");
-      await options.sessionApi
+      const generated = await options.sessionApi
         .regenerateRustMainDocument({
+          diskRevision: rustMainDiskRevision,
           code: source,
-          leanDocument: embeddedLeanDocument.doc,
           revision,
           uri,
         })
@@ -668,17 +725,26 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
             throw error;
           },
         );
-      if (disposed) {
+      if (disposed) return;
+      recordGeneratedWorkspace(generated, source);
+      if (authoredRevision !== rustAuthoredRevision) {
+        options.ui.setStatus("Ready");
+        options.ui.logEvent("Generated output belongs to an earlier Rust revision; newer edits are retained.");
         return;
       }
       lastRustMainSourceSent = source;
-      lastEmbeddedLeanDocument = embeddedLeanDocument;
       options.ui.setDocumentSyncState(uri, "clean");
       options.ui.logEvent("Anneal workspace regenerated. Restarting Lean services.");
       options.ui.setExtractionState("Restarting", "pending");
       options.ui.setStatus("Reconnecting");
       restartRequested = true;
-      options.requestRestart("Anneal workspace regenerated.");
+      options.requestRestart("Anneal workspace regenerated.", () => {
+        if (disposed) return false;
+        if (authoredRevision === rustAuthoredRevision) return true;
+        options.ui.setStatus("Ready");
+        syncRustMainExtractionState(currentDocumentText(uri) ?? source, { logTransition: false });
+        return false;
+      });
     });
     rustMainQueue = job.catch(() => {});
     try {
@@ -689,17 +755,22 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
       }
       const message = error instanceof Error ? error.message : "Anneal workspace regeneration failed.";
       if (trigger === "auto") {
-        suppressedAutoRegenerationSource = currentView?.state.doc.toString() ?? null;
+        suppressedAutoRegenerationSource = attemptedSource;
       }
       options.ui.logEvent(`Anneal workspace regeneration failed: ${message}`);
-      options.ui.setDocumentSyncState(uri, "failed", message);
+      generationFailed = true;
+      const receipt = committedSource as { source: string; authoredRevision: number } | null;
+      options.ui.setDocumentSyncState(uri, receipt
+        ? (receipt.authoredRevision === rustAuthoredRevision && currentDocumentText(uri) === receipt.source ? "clean" : "dirty")
+        : "failed", message);
       options.ui.setStatus("Ready");
     } finally {
       rustMainRegenerationInFlight = false;
       if (!disposed && !restartRequested) {
-        const source = currentView?.state.doc.toString() ?? "";
+        const source = currentDocumentText(uri) ?? "";
         syncRustMainExtractionState(source, { logTransition: false });
         setRegenerateControlState();
+        if (generationFailed) options.ui.setExtractionState("Generation failed", "stale");
       } else if (!disposed) {
         options.ui.setRegenerateState({
           enabled: false,
@@ -709,12 +780,19 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     }
   }
 
+  function currentDocumentText(uri: string): string | undefined {
+    if (uri === currentUri && currentView) return currentView.state.doc.toString();
+    return documentStates.get(uri)?.doc.toString();
+  }
+
   async function mountDocument(uri: string, doc: string): Promise<EditorView> {
     if (disposed) {
       throw new Error("Demo runtime is disposed.");
     }
     const languageId = languageIdForUri(session, uri);
     client?.sync();
+    rustClient?.sync();
+    if (currentView && currentUri) documentStates.set(currentUri, currentView.state);
     currentView?.destroy();
     embeddedEditors.close();
     options.ui.editorHost.replaceChildren();
@@ -729,11 +807,12 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
             ...leanUtilities({
               lineWrapping: true,
             }),
-            ...(rustClient && uri === session.rustMainDocumentUri
-              ? [rustClient.plugin(uri, "rust")]
-              : []),
+            rustBinding.of(rustClient && uri === session.rustMainDocumentUri
+              ? rustClient.plugin(uri, "rust") : []),
             EditorView.updateListener.of((update) => {
               if (update.docChanged) {
+                rustAuthoredRevision++;
+                documentStates.set(uri, update.state);
                 rustMainDiagnosticGate.beginEdit();
                 suppressedAutoRegenerationSource = null;
                 options.ui.setDocumentSyncState(uri, "dirty");
@@ -757,7 +836,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
 
     const view = new EditorView({
       parent: options.ui.editorHost,
-      state: EditorState.create({
+      state: documentStates.get(uri) ?? EditorState.create({
         doc,
         extensions: [
           ...languageExtensions,
@@ -774,8 +853,9 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     options.ui.setCurrentDocument(uri, languageId);
     options.ui.setActiveDocument(uri);
     if (languageId === "rust") {
-      syncRustMainExtractionState(doc, { logTransition: false });
-      scheduleRustMainPersist(session, uri, doc);
+      const mountedSource = view.state.doc.toString();
+      syncRustMainExtractionState(mountedSource, { logTransition: false });
+      scheduleRustMainPersist(session, uri, mountedSource);
     } else {
       setRegenerateControlState();
     }
@@ -793,7 +873,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
   }
 
   async function fetchSessionWithPreparationProgress(): Promise<DemoSession> {
-    const sessionResult = options.sessionApi.fetchSession().then(
+    const sessionResult = options.sessionApi.fetchSession(options.signal).then(
       (session) => ({ kind: "session" as const, session }),
       (error: unknown) => ({ kind: "error" as const, error }),
     );
@@ -809,7 +889,8 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
         throw result.error;
       }
       try {
-        const status = await options.sessionApi.fetchPreparationStatus();
+        const status = await options.sessionApi.fetchPreparationStatus(options.signal);
+        options.signal.throwIfAborted();
         logPreparationStatus(status);
         if (status.phase === "failed") {
           options.ui.setStatus("Preparation failed");
@@ -827,95 +908,64 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     throw new Error("Demo runtime is disposed.");
   }
 
-  options.ui.setStatus("Loading session");
-  const session = await fetchSessionWithPreparationProgress();
-  if (session.preparationStatus) {
-    logPreparationStatus(session.preparationStatus);
-  }
-  if (!session.canRegenerate) {
-    regenerationMode = "manual";
-  }
-  options.ui.setRegenerateAction(() => {
-    void regenerateRustMainWorkspace();
-  });
-  options.ui.setRegenerationModeAction((mode) => {
-    setRegenerationMode(mode, true);
-  });
-  options.ui.setRegenerationMode(regenerationMode, Boolean(session.canRegenerate));
-  options.ui.setRegenerateState({
-    enabled: false,
-    title: session.canRegenerate
-      ? "Regenerate the Anneal workspace from the current Rust source."
-      : "Regeneration is only available for manifest-backed Anneal demos.",
-  });
-  rustMainBaselineFingerprint = session.rustMainDocumentUri
-    ? embeddedLeanHostFingerprint(session.initialDoc)
-    : null;
-  options.ui.setDemoContext({
-    activeExampleLabel:
-      session.availableExamples?.find((example) => example.id === session.activeExampleId)?.label ??
-      session.activeExampleId ??
-      "Default workspace",
-    project: session.demoProject,
-    summary: session.demoSummary,
-    title: session.demoTitle,
-  });
-  options.ui.renderExampleButtons(
-    session.availableExamples ?? [],
-    session.activeExampleId,
-    options.switchExample,
-  );
-  options.ui.setRootUri(session.rootUri);
-  options.ui.setCurrentDocument(session.documentUri);
-  syncRustMainExtractionState(session.initialDoc, { logTransition: false });
-
-  options.ui.setStatus("Connecting to Lean");
-  leanRuntime.connecting();
-  leanSessionOwner = createLeanEditorSession({
-    client: {
-      extensions: [
-        leanProgress,
-        leanInfoviewClientNotifications(() => leanInfoview),
-      ],
-      features: {
-        semanticTokens: true,
-      },
-      notificationHandlers: {
-        "textDocument/publishDiagnostics": (_client, params: lsp.PublishDiagnosticsParams) => {
-          leanInfoview?.forwardServerNotification("textDocument/publishDiagnostics", params);
-          if (
-            params.uri === session.embeddedLeanDocumentUri &&
-            !embeddedLeanDiagnosticGate.acceptsPush(params.version)
-          ) {
-            return true;
-          }
-          applyEmbeddedLeanDiagnostics(params);
-          return false;
-        },
-      },
-      unhandledNotification(_client, method, params) {
-        leanInfoview?.forwardServerNotification(method, params);
-      },
-      rootUri: session.rootUri,
-      sanitizeHTML: sanitizeHtml,
-      timeout: 20_000,
-      workspace: createLeanWorkspace({
-        async loadDocument(uri) {
-          return {
-            doc:
-              uri === session.documentUri
-                ? session.initialDoc
-                : await options.sessionApi.fetchDocument(uri),
-          };
-        },
-        async displayDocument(uri, currentWorkspace) {
-          const file = await currentWorkspace.requestFile(uri);
-          const doc = file?.doc.toString() ?? (await options.sessionApi.fetchDocument(uri));
-          return mountDocument(uri, doc);
-        },
-      }),
+  let rustConnection = new ConnectionScope<{ client: LSPClient; socket: WebSocket }>();
+  const handleBeforeUnload = () => runtime.dispose();
+  const runtime: DemoRuntime = {
+    dispose() {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+      options.signal.removeEventListener("abort", handleBeforeUnload);
+      if (rustMainPersistTimer) {
+        clearTimeout(rustMainPersistTimer);
+        rustMainPersistTimer = null;
+      }
+      if (rustMainAutoRegenerateTimer) {
+        clearTimeout(rustMainAutoRegenerateTimer);
+        rustMainAutoRegenerateTimer = null;
+      }
+      if (rustMainSyncTimer) {
+        clearTimeout(rustMainSyncTimer);
+        rustMainSyncTimer = null;
+      }
+      if (rustMainDiagnosticTimer) {
+        clearTimeout(rustMainDiagnosticTimer);
+        rustMainDiagnosticTimer = null;
+      }
+      if (embeddedLeanDiagnosticTimer) {
+        clearTimeout(embeddedLeanDiagnosticTimer);
+        embeddedLeanDiagnosticTimer = null;
+      }
+      options.ui.setRegenerateAction(null);
+      options.ui.setRegenerateState({ enabled: false });
+      options.ui.setRegenerationModeAction(null);
+      options.ui.setRegenerationMode("manual", false);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      detachLeanSocketListeners?.();
+      detachLeanSocketListeners = null;
+      embeddedEditors.close();
+      currentView?.destroy();
+      currentView = null;
+      demoBridge.clear();
+      embeddedLeanServerLease?.release();
+      embeddedLeanServerLease = null;
+      leanInfoview?.serverStopped({ message: "Lean server stopped.", reason: "Demo runtime disposed." });
+      leanInfoview?.dispose();
+      leanInfoview = null;
+      leanSessionOwner?.dispose();
+      leanSessionOwner = null;
+      leanRuntime.stopped();
+      rustConnection.dispose();
+      rustProgress.clear();
+      rustRuntime.stopped();
+      socket = null;
+      rustSocket = null;
+      workspace = null;
+      client = null;
+      rustClient = null;
     },
-  });
+  };
 
   function attachLeanSocketListeners(activeSocket: WebSocket): void {
     const reconnectAfterClose = () => {
@@ -943,7 +993,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     if (!owner) {
       throw new Error("Lean editor session is unavailable.");
     }
-    const nextSocket = await options.sessionApi.connectWebSocket(session.websocketUrl);
+    const nextSocket = await options.sessionApi.connectWebSocket(session.websocketUrl, options.signal);
     if (disposed) {
       nextSocket.close();
       throw new Error("Demo runtime was disposed while connecting to Lean.");
@@ -969,6 +1019,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     client = connection.client;
     workspace = connection.client.workspace as LeanWorkspace;
     await connection.initialized;
+    if (disposed || socket !== nextSocket) throw new Error("Lean connection retired during startup.");
     attachLeanSocketListeners(nextSocket);
   }
 
@@ -981,9 +1032,12 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     leanInfoview.serverRestarted(leanInitializeResult ?? undefined);
     if (session.embeddedLeanDocumentUri) {
       embeddedLeanServerLease?.release();
-      embeddedLeanServerLease = await activeWorkspace.acquireServerDocument(
-        session.embeddedLeanDocumentUri,
-      );
+      const lease = await activeWorkspace.acquireServerDocument(session.embeddedLeanDocumentUri);
+      if (disposed || workspace !== activeWorkspace) {
+        lease?.release();
+        return;
+      }
+      embeddedLeanServerLease = lease;
       embeddedLeanDiagnosticGate.recordSync(embeddedLeanServerLease?.file.version);
     }
     leanInfoview.updateCursorLocation();
@@ -1035,152 +1089,303 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     }
   }
 
-  await connectLeanGeneration(false);
-  leanRuntime.ready();
-  leanInfoview = createLeanInfoviewHost({
-    client() {
-      return client;
-    },
-    container: options.ui.infoviewHost,
-    currentLanguageId() {
-      return currentLanguageId;
-    },
-    currentUri() {
-      return currentUri;
-    },
-    currentView() {
-      return currentView;
-    },
-    requestRestart(reason) {
-      void reconnectLean(reason).catch(() => undefined);
-    },
-    workspace() {
-      return workspace;
-    },
-  });
-  await activateLeanInfoviewGeneration();
+  function rebindRust(client: LSPClient | null): void {
+    const uri = session.rustMainDocumentUri;
+    if (!uri) return;
+    const effect = rustBinding.reconfigure(client ? client.plugin(uri, "rust") : []);
+    if (currentUri === uri && currentView) {
+      currentView.dispatch({ selection: currentView.state.selection });
+      currentView.dispatch({ effects: effect });
+    }
+    else {
+      const state = documentStates.get(uri);
+      if (state) documentStates.set(uri, state.update({ effects: effect }).state);
+    }
+  }
 
-  if (session.rustMainWebsocketUrl) {
-    rustRuntime.connecting();
-    rustSocket = await options.sessionApi.connectWebSocket(session.rustMainWebsocketUrl);
-    rustRuntime.initializing();
-    rustClient = new LSPClient({
-      extensions: [
-        rustProgress, ...languageServerExtensions(),
-        { clientCapabilities: { experimental: { serverStatusNotification: true } } },
-      ],
-      notificationHandlers: {
-        "experimental/serverStatus": (_client, params: { quiescent?: boolean }) => {
-          // Workspace loading can discard Cargo results from an early save.
-          // Recheck the saved buffer once loading finishes. Cargo checks do not
-          // change this workspace-loading state, so this cannot form a loop.
-          if (params.quiescent === true) notifyRustMainSaved();
-          return true;
-        },
-        "textDocument/publishDiagnostics": (_client, params: lsp.PublishDiagnosticsParams) => {
-          if (
-            params.uri === session.rustMainDocumentUri &&
-            !rustMainDiagnosticGate.acceptsPush(params.version)
-          ) {
+  async function connectRustGeneration(): Promise<void> {
+    if (!session.rustMainWebsocketUrl) return;
+    const scope = rustConnection;
+    await scope.open(async () => {
+      rustRuntime.connecting();
+      const nextSocket = await options.sessionApi.connectWebSocket(session.rustMainWebsocketUrl!, scope.signal);
+      scope.own(() => nextSocket.close());
+      nextSocket.addEventListener("close", () => scope.dispose(), { once: true });
+      nextSocket.addEventListener("error", () => scope.dispose(), { once: true });
+      if (disposed || scope.disposed) throw new Error("Rust generation retired");
+      rustRuntime.initializing();
+      const nextClient = new LSPClient({
+        extensions: [
+          rustProgress, ...languageServerExtensions(),
+          { clientCapabilities: { experimental: { serverStatusNotification: true } } },
+        ],
+        notificationHandlers: {
+          "experimental/serverStatus": (_client, params: { quiescent?: boolean }) => {
+            // Workspace loading can discard Cargo results from an early save.
+            // Recheck the saved buffer once loading finishes. Cargo checks do not
+            // change this workspace-loading state, so this cannot form a loop.
+            if (rustClient === _client && params.quiescent === true) notifyRustMainSaved();
             return true;
-          }
-          // rust-analyzer's pulls omit Cargo diagnostics. Once a push is
-          // accepted for this version, an empty native pull must not erase it.
-          if (params.uri === session.rustMainDocumentUri) {
-            rustMainPushTicket = rustMainDiagnosticGate.ticket();
-          }
-          return applyRustMainDiagnostics(params);
+          },
+          "textDocument/publishDiagnostics": (_client, params: lsp.PublishDiagnosticsParams) => {
+            if (scope !== rustConnection || scope.disposed || rustClient !== _client) return true;
+            if (
+              params.uri === session.rustMainDocumentUri &&
+              !rustMainDiagnosticGate.acceptsPush(params.version)
+            ) {
+              return true;
+            }
+            // rust-analyzer's pulls omit Cargo diagnostics. Once a push is
+            // accepted for this version, an empty native pull must not erase it.
+            if (params.uri === session.rustMainDocumentUri) {
+              rustMainPushTicket = rustMainDiagnosticGate.ticket();
+            }
+            return applyRustMainDiagnostics(params);
+          },
         },
-      },
-      rootUri: session.rustRootUri ?? session.rootUri,
-      sanitizeHTML: sanitizeHtml,
-      timeout: 20_000,
+        rootUri: session.rustRootUri ?? session.rootUri,
+        sanitizeHTML: sanitizeHtml,
+        timeout: 20_000,
+      });
+      scope.own(() => nextClient.disconnect());
+      nextClient.connect(rustProgress.wrapTransport(createWebSocketTransport(nextSocket)));
+      await nextClient.initializing;
+      if (disposed || scope !== rustConnection || scope.disposed) throw new Error("Rust generation retired");
+      rustClient = nextClient;
+      rustSocket = nextSocket;
+      rebindRust(nextClient);
+      const interrupted = () => {
+        if (!disposed && rustSocket === nextSocket) void reconnectRust();
+      };
+      nextSocket.addEventListener("close", interrupted, { once: true });
+      nextSocket.addEventListener("error", interrupted, { once: true });
+      rustRuntime.ready();
+      notifyRustMainSaved();
+      options.ui.logEvent("rust-analyzer initialized.");
+      return { client: nextClient, socket: nextSocket };
+    }).catch(error => {
+      if (rustConnection === scope && !disposed) rustConnection = new ConnectionScope();
+      throw error;
     });
-    rustClient.connect(rustProgress.wrapTransport(createWebSocketTransport(rustSocket)));
-    await rustClient.initializing;
-    rustRuntime.ready();
-    options.ui.logEvent("rust-analyzer initialized.");
-  } else {
-    rustRuntime.stopped();
+  }
+
+  function reconnectRust(): Promise<void> {
+    if (rustReconnectPromise) return rustReconnectPromise;
+    rustRuntime.recordConnectionStatus({ phase: "stale", message: "Reconnecting" });
+    rustMainDiagnosticGate.beginEdit();
+    rebindRust(null);
+    rustConnection.dispose();
+    rustConnection = new ConnectionScope();
+    rustSocket = null;
+    rustClient = null;
+    rustProgress.clear();
+    rustReconnectPromise = (async () => {
+      for (let attempt = 0; attempt < 3 && !disposed; attempt++) {
+        try {
+          await connectRustGeneration();
+          if (session.rustMainDocumentUri) {
+            rustMainDiagnosticGate.recordSync((rustClient as LSPClient | null)?.workspace.getFile(session.rustMainDocumentUri)?.version);
+          }
+          options.ui.logEvent("Rust server reconnected; editor state preserved.");
+          return;
+        } catch (error) {
+          rustConnection.dispose();
+          rustConnection = new ConnectionScope();
+          if (attempt === 2) {
+            rustRuntime.recordConnectionStatus({ phase: "failed", message: String(error) });
+            options.ui.logEvent(`Rust reconnect failed: ${String(error)}`);
+          } else await delay(250 * (attempt + 1));
+        }
+      }
+    })().finally(() => { rustReconnectPromise = null; });
+    return rustReconnectPromise;
   }
 
   const openDocument = async (uri: string): Promise<void> => {
-    const file = await workspace?.requestFile(uri);
-    const doc = file?.doc.toString() ?? (await options.sessionApi.fetchDocument(uri));
+    const activation = ++activationRevision;
+    if (uri === currentUri && currentView) return;
+    if (languageIdForUri(session, uri) === "rust" && !rustClient && session.rustMainWebsocketUrl) await connectRustGeneration();
+    const retained = currentDocumentText(uri);
+    const file = languageIdForUri(session, uri) === "rust"
+      ? rustClient?.workspace.getFile(uri) : await workspace?.requestFile(uri);
+    const doc = retained ?? file?.doc.toString() ?? (await options.sessionApi.fetchDocument(uri));
+    if (disposed || activation !== activationRevision) return;
     await mountDocument(uri, doc);
     options.ui.logEvent(`Opened ${uri.split("/").at(-1) ?? uri}`);
   };
 
-  demoBridge.install(openDocument);
-  options.ui.renderDocumentButtons(session.documents, openDocument);
-  await mountDocument(session.documentUri, session.initialDoc);
-  leanInfoview.updateCursorLocation();
+  let session: DemoSession;
+  async function start(): Promise<DemoRuntime> {
+    options.signal.throwIfAborted();
+    options.signal.addEventListener("abort", handleBeforeUnload, { once: true });
+    window.addEventListener("beforeunload", handleBeforeUnload);
 
-  const handleBeforeUnload = () => {
+    options.ui.setStatus("Loading session");
+    session = await fetchSessionWithPreparationProgress();
+    options.signal.throwIfAborted();
+    rustMainDiskRevision = session.rustMainDiskRevision ?? "";
+    const preferredLeanFile = new URLSearchParams(location.search).get("example") === "basic"
+      ? "Main.lean" : "AeneasDemo.lean";
+    const leanDocumentUri = session.documents.find(uri => uri.endsWith(`/${preferredLeanFile}`)) ??
+      session.documents.find(uri => uri.endsWith("/Main.lean"));
+    const initialUri = new URLSearchParams(location.search).get("mode") !== "rust" && leanDocumentUri
+      ? leanDocumentUri : session.documentUri;
+    const initialDoc = initialUri === session.documentUri
+      ? session.initialDoc : await options.sessionApi.fetchDocument(initialUri, options.signal);
+    options.signal.throwIfAborted();
+    if (session.preparationStatus) {
+      logPreparationStatus(session.preparationStatus);
+    }
+    if (!session.canRegenerate) {
+      regenerationMode = "manual";
+    }
+    options.ui.setRegenerateAction(() => {
+      void regenerateRustMainWorkspace();
+    });
+    options.ui.setRegenerationModeAction((mode) => {
+      setRegenerationMode(mode, true);
+    });
+    options.ui.setRegenerationMode(regenerationMode, Boolean(session.canRegenerate));
+    options.ui.setRegenerateState({
+      enabled: false,
+      title: session.canRegenerate
+        ? "Regenerate the Anneal workspace from the current Rust source."
+        : "Regeneration is only available for manifest-backed Anneal demos.",
+    });
+    if (session.rustMainDocumentUri) recordGeneratedWorkspace(session, session.initialDoc);
+    options.ui.setDemoContext({
+      activeExampleLabel:
+        session.availableExamples?.find((example) => example.id === session.activeExampleId)?.label ??
+        session.activeExampleId ??
+        "Default workspace",
+      project: session.demoProject,
+      summary: session.demoSummary,
+      title: session.demoTitle,
+    });
+    options.ui.renderExampleButtons(
+      session.availableExamples ?? [],
+      session.activeExampleId,
+      options.switchExample,
+    );
+    options.ui.setRegenerationAvailable(session.canRegenerate === true);
+    options.ui.setRootUri(session.rootUri);
+    options.ui.setCurrentDocument(initialUri);
+    options.ui.setExtractionState("Checking", "pending");
+
+    options.ui.setStatus("Connecting to Lean");
+    leanRuntime.connecting();
+    leanSessionOwner = createLeanEditorSession({
+      client: {
+        extensions: [
+          leanProgress,
+          leanInfoviewClientNotifications(() => leanInfoview),
+          filterLeanHovers(params => {
+            if (!currentView || params.textDocument.uri !== currentUri) return false;
+            const { line, character } = params.position;
+            const state = currentView.state;
+            if (line < 0 || line >= state.doc.lines) return false;
+            const sourceLine = state.doc.line(line + 1);
+            if (character < 0 || character > sourceLine.length) return false;
+            const pos = sourceLine.from + character;
+            const block = embeddedEditors.sourceBlockAt(state, pos);
+            return !!block?.key.startsWith("rust:") && rustPositionAt(block, pos) !== null;
+          }),
+        ],
+        features: {
+          semanticTokens: true,
+        },
+        notificationHandlers: {
+          "textDocument/publishDiagnostics": (_client, params: lsp.PublishDiagnosticsParams) => {
+            leanInfoview?.forwardServerNotification("textDocument/publishDiagnostics", params);
+            if (
+              params.uri === session.embeddedLeanDocumentUri &&
+              !embeddedLeanDiagnosticGate.acceptsPush(params.version)
+            ) {
+              return true;
+            }
+            applyEmbeddedLeanDiagnostics(params);
+            return false;
+          },
+        },
+        unhandledNotification(_client, method, params) {
+          leanInfoview?.forwardServerNotification(method, params);
+        },
+        rootUri: session.rootUri,
+        sanitizeHTML: sanitizeHtml,
+        timeout: 20_000,
+        workspace: createLeanWorkspace({
+          async loadDocument(uri) {
+            return {
+              doc:
+                uri === session.documentUri
+                  ? session.initialDoc
+                  : await options.sessionApi.fetchDocument(uri),
+            };
+          },
+          async displayDocument(uri, currentWorkspace) {
+            const file = await currentWorkspace.requestFile(uri);
+            const doc = file?.doc.toString() ?? (await options.sessionApi.fetchDocument(uri));
+            return mountDocument(uri, doc);
+          },
+          onDocumentChange(uri, file, update) {
+            // Hidden generated files and workspace edits also update any retained
+            // editor state, so reopening cannot reintroduce its older text.
+            const state = documentStates.get(uri);
+            if (!state || uri === currentUri) return;
+            const next = state.update(update).state;
+            documentStates.set(uri, next.doc.eq(file.doc) ? next : state.update({
+              changes: { from: 0, to: state.doc.length, insert: file.doc },
+            }).state);
+          },
+        }),
+      },
+    });
+
+    await connectLeanGeneration(false);
+    leanRuntime.ready();
+    leanInfoview = createLeanInfoviewHost({
+      client() {
+        return client;
+      },
+      container: options.ui.infoviewHost,
+      currentLanguageId() {
+        return currentLanguageId;
+      },
+      currentUri() {
+        return currentUri;
+      },
+      currentView() {
+        return currentView;
+      },
+      requestRestart(reason) {
+        void reconnectLean(reason).catch(() => undefined);
+      },
+      workspace() {
+        return workspace;
+      },
+    });
+    await activateLeanInfoviewGeneration();
+    options.signal.throwIfAborted();
+
+    demoBridge.install(openDocument);
+    options.ui.renderDocumentButtons(session.documents, openDocument);
+    if (languageIdForUri(session, initialUri) === "rust") await connectRustGeneration();
+    await mountDocument(initialUri, initialDoc);
+    if (languageIdForUri(session, initialUri) !== "rust") {
+      syncRustMainExtractionState(session.initialDoc, { logTransition: false });
+    }
+    leanInfoview.updateCursorLocation();
+
+    options.ui.setStatus("Ready");
+    options.ui.logEvent("Lean server initialized.");
+    options.signal.throwIfAborted();
+    return runtime;
+  }
+
+  try {
+    return await start();
+  } catch (error) {
     runtime.dispose();
-  };
-
-  window.addEventListener("beforeunload", handleBeforeUnload);
-
-  options.ui.setStatus("Ready");
-  options.ui.logEvent("Lean server initialized.");
-
-  const runtime: DemoRuntime = {
-    dispose() {
-      if (disposed) {
-        return;
-      }
-      disposed = true;
-      if (rustMainPersistTimer) {
-        clearTimeout(rustMainPersistTimer);
-        rustMainPersistTimer = null;
-      }
-      if (rustMainAutoRegenerateTimer) {
-        clearTimeout(rustMainAutoRegenerateTimer);
-        rustMainAutoRegenerateTimer = null;
-      }
-      if (rustMainSyncTimer) {
-        clearTimeout(rustMainSyncTimer);
-        rustMainSyncTimer = null;
-      }
-      if (rustMainDiagnosticTimer) {
-        clearTimeout(rustMainDiagnosticTimer);
-        rustMainDiagnosticTimer = null;
-      }
-      if (embeddedLeanDiagnosticTimer) {
-        clearTimeout(embeddedLeanDiagnosticTimer);
-        embeddedLeanDiagnosticTimer = null;
-      }
-      options.ui.setRegenerateAction(null);
-      options.ui.setRegenerateState({ enabled: false });
-      options.ui.setRegenerationModeAction(null);
-      options.ui.setRegenerationMode("manual", false);
-      window.removeEventListener("beforeunload", handleBeforeUnload);
-      detachLeanSocketListeners?.();
-      detachLeanSocketListeners = null;
-      embeddedEditors.close();
-      currentView?.destroy();
-      currentView = null;
-      demoBridge.clear();
-      embeddedLeanServerLease?.release();
-      embeddedLeanServerLease = null;
-      leanInfoview?.serverStopped({ message: "Lean server stopped.", reason: "Demo runtime disposed." });
-      leanInfoview?.dispose();
-      leanInfoview = null;
-      leanSessionOwner?.dispose();
-      leanSessionOwner = null;
-      leanRuntime.stopped();
-      rustClient?.disconnect();
-      rustProgress.clear();
-      rustRuntime.stopped();
-      rustSocket?.close();
-      socket = null;
-      rustSocket = null;
-      workspace = null;
-      client = null;
-      rustClient = null;
-    },
-  };
-
-  return runtime;
+    throw error;
+  }
 }
