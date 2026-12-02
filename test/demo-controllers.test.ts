@@ -98,3 +98,21 @@ test("canceling debounced work and disposal settle callers without starting new 
   persistence.dispose(); expect(await retired).toBeNull();
   await vi.runAllTimersAsync(); expect(save).not.toHaveBeenCalled();
 });
+
+test("selection reports the attempted snapshot even when its source save rejects", async () => {
+  const current = snapshot(1, "conflicting edit");
+  const save = vi.fn(async () => { throw new Error("disk conflict"); });
+  const selected = vi.fn();
+  const generate = vi.fn();
+  const persistence = new SourcePersistence<{ diskRevision: string; revision: number }>({
+    initialDiskRevision: "disk-0",
+    currentSnapshot: () => current,
+    isCurrent: () => true,
+    save,
+  });
+  await expect(persistence.withSavedSnapshot(generate, selected)).rejects.toThrow("disk conflict");
+  expect(selected).toHaveBeenCalledExactlyOnceWith(current);
+  expect(selected.mock.invocationCallOrder[0]).toBeLessThan(save.mock.invocationCallOrder[0]!);
+  expect(generate).not.toHaveBeenCalled();
+  persistence.dispose();
+});
