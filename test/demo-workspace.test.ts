@@ -404,7 +404,7 @@ it("validates a queued save after an external example switch even when disk hash
 it("reserves Rust workspace slots before allocation and releases them after removal", async () => {
   const { demoDir } = await createFixture();
   const workspace = createDemoWorkspace(demoDir, { maxRustBlockSessions: 1 });
-  const first = workspace.createRustBlockSession("first", "fn first() {}");
+  const first = workspace.createRustBlockSession("first".repeat(256), "fn first() {}");
   await expect(workspace.createRustBlockSession("second", "fn second() {}"))
     .rejects.toMatchObject({ code: "ERR_RUST_SESSION_CAPACITY" });
   await workspace.releaseRustBlockSession((await first).key);

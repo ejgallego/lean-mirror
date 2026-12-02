@@ -191,7 +191,7 @@ export function createDemoWorkspace(demoDir, options = {}) {
     }
     // Reserve a slot before any filesystem work. Active sessions and pending
     // allocations share the same capacity until their workspaces are removed.
-    key = `${key}:${randomUUID()}`;
+    key = `${slugify(key).slice(0, 64)}:${randomUUID()}`;
     const { documentPath, rootPath, slug } = rustBlockPaths(key);
     const entry = { key, slug, rootPath, active: false, retired: false, expiry: null };
     rustSessions.set(key, entry);
