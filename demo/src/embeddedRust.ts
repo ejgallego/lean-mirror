@@ -1,4 +1,5 @@
-import { RustSessionOwner } from "./rustSessionOwner.js";
+import { RustAnalysisTimeout, RustSessionOwner } from "./rustSessionOwner.js";
+import { delay } from "./runtimeSupport.js";
 import type { Extension } from "@codemirror/state";
 import { Compartment, EditorState } from "@codemirror/state";
 import { rust } from "@codemirror/lang-rust";
@@ -174,7 +175,7 @@ function createRustInlineHandle(
   toggle.textContent = editing ? "Preview Rust" : "Edit Rust";
   container.append(toggle, status, preview, diagnosticSummary, editorHost);
   const binding = new Compartment();
-  let previewEpoch = 0;
+  let previewRequest: AbortController | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectDelay = 250;
   let connectPromise: Promise<void> | null = null;
@@ -370,33 +371,63 @@ function createRustInlineHandle(
     }, 350);
   }
 
+  function cancelPreview(): void {
+    previewRequest?.abort();
+    previewRequest = null;
+  }
+
   async function refreshPreview(): Promise<void> {
-    const epoch = ++previewEpoch;
+    cancelPreview();
+    if (destroyed || editing) return;
     const source = latestCode;
+    const revision = currentDocVersion;
     renderRustPreview(preview, source, [], async () => null);
+    const activeOwner = owner;
     const activeClient = client;
     const activeSession = sessionInfo;
-    if (!activeClient || !activeSession || !nestedView) return;
-    activeClient.sync();
+    if (!activeOwner || !activeClient || !activeSession) return;
+
+    previewRequest = new AbortController();
+    const { signal } = previewRequest;
+    const isCurrent = () => !signal.aborted && !destroyed && !editing &&
+      activeOwner === owner && activeClient === client && activeSession === sessionInfo &&
+      revision === currentDocVersion && source === latestCode;
     try {
-      await owner?.analysisReady();
+      activeClient.sync();
+      let reportedTimeout = false;
+      while (isCurrent()) {
+        try {
+          await activeOwner.analysisReady(signal);
+          break;
+        } catch (error) {
+          if (!isCurrent()) return;
+          if (!(error instanceof RustAnalysisTimeout)) throw error;
+          if (!reportedTimeout) {
+            options.log(`Rust preview analysis pending: ${error.message}`);
+            reportedTimeout = true;
+          }
+          await delay(500, signal);
+        }
+      }
+      // The client has no per-request abort API. Drop any late response.
+      if (!isCurrent()) return;
       const tokens = await activeClient.request<{ textDocument: { uri: string } }, RustPreviewToken[]>(
         "rosetta/preview", { textDocument: { uri: activeSession.documentUri } },
       );
-      if (destroyed || epoch !== previewEpoch || source !== latestCode || client !== activeClient) return;
+      if (!isCurrent()) return;
       renderRustPreview(preview, source, tokens, async position => {
-        if (source !== latestCode || activeClient !== client) return null;
+        if (!isCurrent()) return null;
         try {
           const result = await activeClient.request<lsp.HoverParams, lsp.Hover | null>("textDocument/hover", {
             position, textDocument: { uri: activeSession.documentUri },
           });
-          return result ? normalizeRustHover(result.contents)?.value ?? null : null;
+          return result && isCurrent() ? normalizeRustHover(result.contents)?.value ?? null : null;
         } catch { return null; }
       });
+      options.outerView.requestMeasure();
     } catch (error) {
-      if (!destroyed && epoch === previewEpoch) options.log(`Rust preview analysis pending: ${String(error)}`);
+      if (isCurrent()) options.log(`Rust preview analysis pending: ${String(error)}`);
     }
-    options.outerView.requestMeasure();
   }
 
   nestedView = new EditorView({
@@ -415,6 +446,7 @@ function createRustInlineHandle(
         binding.of([]),
         EditorView.updateListener.of(update => {
           if (!update.docChanged || syncingFromOuter) return;
+          cancelPreview();
           currentDocVersion++;
           latestCode = update.state.doc.toString();
           options.syncOuter(latestCode);
@@ -430,8 +462,11 @@ function createRustInlineHandle(
     editorHost.hidden = !editing;
     preview.hidden = editing;
     toggle.textContent = editing ? "Preview Rust" : "Edit Rust";
-    if (editing) { nestedView?.requestMeasure(); nestedView?.focus(); }
-    else void refreshPreview();
+    if (editing) {
+      cancelPreview();
+      nestedView?.requestMeasure();
+      nestedView?.focus();
+    } else void refreshPreview();
     options.outerView.requestMeasure();
   });
 
@@ -439,6 +474,7 @@ function createRustInlineHandle(
     if (connectPromise || destroyed) return connectPromise ?? Promise.resolve();
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     connectPromise = (async () => {
+      cancelPreview();
       diagnosticPullEpoch++;
       if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
       if (diagnosticPullTimer) { clearTimeout(diagnosticPullTimer); diagnosticPullTimer = null; }
@@ -487,6 +523,7 @@ function createRustInlineHandle(
         nestedView?.dispatch({ effects: binding.reconfigure(nextClient.plugin(session.documentUri, "rust")) });
         const interrupted = () => {
           if (!destroyed && socket === nextSocket) {
+            cancelPreview();
             status.hidden = false;
             status.textContent = "Reconnecting Rust through Rosetta";
             scheduleReconnect();
@@ -524,7 +561,7 @@ function createRustInlineHandle(
   return {
     destroy() {
       destroyed = true;
-      previewEpoch++;
+      cancelPreview();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (persistTimer) {
         clearTimeout(persistTimer);

@@ -771,6 +771,7 @@ test("Lean basic example shows editable raw Verso source with current Rust and L
 });
 
 test("rendered mode keeps Rosetta preview and all inline Rust editor features", async ({ page }) => {
+  test.setTimeout(90_000);
   const methods = new Set<string>();
   await page.routeWebSocket(/\/rust-lsp\?/, route => {
     const server = route.connectToServer();
@@ -786,7 +787,7 @@ test("rendered mode keeps Rosetta preview and all inline Rust editor features", 
   const preview = page.getByLabel("Rust code preview");
   await expect(preview).toBeVisible();
   const token = preview.locator('[data-rosetta-token="function"]').filter({ hasText: /^add$/ }).first();
-  await expect(token).toBeVisible();
+  await expect(token).toBeVisible({ timeout: 40_000 });
   await token.hover();
   await expect(token).toHaveAttribute("title", /add/);
   await page.getByRole("button", { name: "Edit Rust", exact: true }).click();
@@ -836,7 +837,72 @@ test("rendered mode keeps Rosetta preview and all inline Rust editor features", 
   expect(await page.evaluate(() => (window as any).__consumeConsoleErrors())).toEqual([]);
 });
 
+async function openPreviewWithSlowAnalyzer(page: Page) {
+  const analyzer = { ready: false, readinessRequests: 0, previewRequests: 0 };
+  await page.routeWebSocket(/\/rust-lsp\?/, route => {
+    route.onMessage(raw => {
+      const message = JSON.parse(String(raw));
+      if (message.id === undefined) return;
+      let result: unknown = null;
+      if (message.method === "initialize") {
+        result = { capabilities: { textDocumentSync: 1 } };
+      } else if (message.method === "rosetta/ready") {
+        analyzer.readinessRequests++;
+        result = analyzer.ready;
+      } else if (message.method === "rosetta/preview") {
+        analyzer.previewRequests++;
+        result = [{
+          tokenType: "function",
+          range: { start: { line: 0, character: 3 }, end: { line: 0, character: 6 } },
+        }];
+      } else if (message.method === "textDocument/diagnostic") {
+        result = { kind: "full", items: [] };
+      }
+      route.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+    });
+  });
+  await page.goto("/?example=basic");
+  await expect(statusValue(page, "status")).toHaveText("Ready");
+  await pauseDemoClock(page);
+  await clickButtonByText(page, "Render Rust");
+  const preview = page.getByLabel("Rust code preview");
+  await expect(preview).toContainText("fn add");
+  await expect.poll(() => analyzer.readinessRequests).toBe(1);
+
+  await page.clock.fastForward(15_100);
+  await page.clock.runFor(200);
+  await expect(page.locator("#events")).toContainText("Rust preview analysis pending");
+  expect(analyzer.previewRequests).toBe(0);
+  return { analyzer, preview };
+}
+
+test("visible Rust preview gains semantic colors after the first readiness deadline", async ({ page }) => {
+  const { analyzer, preview } = await openPreviewWithSlowAnalyzer(page);
+  analyzer.ready = true;
+  await page.clock.runFor(1_000);
+
+  await expect(preview.locator('[data-rosetta-token="function"]')).toHaveText("add");
+  expect(analyzer.previewRequests).toBe(1);
+});
+
+test("hiding the Rust preview cancels its pending readiness retry", async ({ page }) => {
+  const { analyzer, preview } = await openPreviewWithSlowAnalyzer(page);
+  const requests = analyzer.readinessRequests;
+  await clickButtonByText(page, "Edit Rust");
+  await expect(preview).toBeHidden();
+  expect(await page.evaluate(() => window.__leanDemo?.replaceCurrentText("fn add", "fn sum"))).toBe(true);
+  analyzer.ready = true;
+  await page.clock.runFor(1_000);
+  expect(analyzer.readinessRequests).toBe(requests);
+  expect(analyzer.previewRequests).toBe(0);
+
+  await clickButtonByText(page, "Preview Rust");
+  await expect(preview.locator('[data-rosetta-token="function"]')).toHaveText("sum");
+  expect(analyzer.previewRequests).toBe(1);
+});
+
 test("inline Rust retries a failed Rosetta reconnect and preserves preview toggles", async ({ page }) => {
+  test.setTimeout(90_000);
   let socket: import("@playwright/test").WebSocketRoute | undefined;
   let connections = 0;
   await page.routeWebSocket(/\/rust-lsp\?/, route => {
@@ -846,7 +912,7 @@ test("inline Rust retries a failed Rosetta reconnect and preserves preview toggl
     route.connectToServer();
   });
   await page.goto("/?example=basic&view=rendered");
-  await expect(page.getByLabel("Rust code preview").locator("[data-rosetta-token]").first()).toBeVisible();
+  await expect(page.getByLabel("Rust code preview").locator("[data-rosetta-token]").first()).toBeVisible({ timeout: 40_000 });
   await page.getByRole("button", { name: "Edit Rust", exact: true }).click();
   const content = page.locator(".cm-embedded-block-inline .cm-content");
   const saved = waitForRustWidgetSave(page);

@@ -1,6 +1,13 @@
 import { ConnectionScope } from "./connectionScope.js";
 import { createLeanEditorSession, createWebSocketTransport, type LeanEditorSessionOptions } from "codemirror-lean4-lsp";
 import type { DemoSessionApi, RustSession } from "./demoSession.js";
+import { delay } from "./runtimeSupport.js";
+
+export class RustAnalysisTimeout extends Error {
+  constructor() {
+    super("Rust analysis is unavailable or still loading");
+  }
+}
 
 /** One scope owns allocation, transport, client generation, and backend release. */
 export class RustSessionOwner {
@@ -38,17 +45,18 @@ export class RustSessionOwner {
       finally { clearTimeout(deadline); }
     });
   }
-  async analysisReady(): Promise<void> {
+  async analysisReady(signal?: AbortSignal): Promise<void> {
+    const active = signal ? AbortSignal.any([signal, this.scope.signal]) : this.scope.signal;
     const deadline = Date.now() + 15_000;
-    while (!this.disposed && Date.now() < deadline) {
-      if (await this.session.client?.request("rosetta/ready", {})) return;
-      await new Promise<void>(resolve => {
-        const done = () => { clearTimeout(timer); this.scope.signal.removeEventListener("abort", done); resolve(); };
-        const timer = setTimeout(done, 100);
-        this.scope.signal.addEventListener("abort", done, { once: true });
-      });
+    while (Date.now() < deadline) {
+      active.throwIfAborted();
+      const ready = await this.session.client?.request("rosetta/ready", {});
+      active.throwIfAborted();
+      if (ready) return;
+      await delay(100, active);
     }
-    throw new Error("Rust analysis is unavailable or still loading");
+    active.throwIfAborted();
+    throw new RustAnalysisTimeout();
   }
   private async release() {
     const info = this.info; this.info = null;
