@@ -28,7 +28,7 @@
     "node": ">=20.19"
   },
   "overrides": {
-    "undici": "7.28.0"
+    "undici": "7.30.3"
   },
   "packageManager": "npm@11.11.0",
   "publishConfig": {
@@ -146,8 +146,8 @@
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "typescript": "^6.0.2",
-    "vite": "^8.1.5",
-    "vitest": "^4.1.10",
-    "ws": "^8.21.1"
+    "vite": "^8.4.1",
+    "vitest": "^4.1.12",
+    "ws": "^8.23.1"
   }
 }
