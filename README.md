@@ -35,11 +35,10 @@ npm run demo:setup
 npm run demo
 ```
 
-Setup installs the Lean and Rust versions the demos use, installs the JavaScript
-dependencies, and builds the examples. The first setup can take a few minutes
-while it downloads the tools and builds Rosetta, which provides Rust support
-inside Lean comments. You don't need a separate Rosetta or Aeneas installation.
-Run setup again after pulling updates; it reuses previous downloads and builds.
+Setup installs the pinned Lean and Rust tools and JavaScript dependencies, then
+builds the examples. The first run can take a few minutes while Lake fetches
+Rosetta, which provides Rust support inside Lean comments. Rerun setup after
+pulling updates to reuse the existing downloads and builds.
 
 - **Rust in Lean:** <http://127.0.0.1:5173/>
 - **Lean in Rust:** <http://127.0.0.1:5173/?mode=rust>

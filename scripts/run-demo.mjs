@@ -5,13 +5,15 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 
 import { readDemoConfig } from "./demo-config.mjs";
-import { resolveRosettaSource } from "../demo/server/rosetta.mjs";
+import { resolveRosettaCheckout } from "../demo/server/rosetta.mjs";
 
 const rootDir = fileURLToPath(new URL("..", import.meta.url));
 const demo = readDemoConfig(process.env);
-const rosettaSource = await resolveRosettaSource();
-const rosettaModules = resolve(rosettaSource, "Rosetta");
-const rosettaConfigFiles = ["Rosetta.lean", "lakefile.toml", "lean-toolchain"].map(name => resolve(rosettaSource, name));
+const rosettaCheckout = process.env.LEAN_DEMO_LEAN_ONLY === "1" ? null : await resolveRosettaCheckout();
+const rosettaSources = rosettaCheckout
+  ? ["Rosetta", "Rosetta.lean", "lakefile.toml", "lake-manifest.json", "lean-toolchain"]
+      .map(name => resolve(rosettaCheckout, name))
+  : [];
 const defaultBackendReadyTimeoutMs =
   process.env.LEAN_DEMO_LEAN_ONLY === "1" ? "60000" : "300000";
 const backendReadyTimeoutMs = Number.parseInt(
@@ -44,10 +46,11 @@ function shortPath(path) {
 
 function shouldRestartBridges(path) {
   const absolute = resolve(path);
-  if (rosettaConfigFiles.includes(absolute) || absolute.startsWith(rosettaModules + sep)) return true;
+  if (rosettaSources.some(source => absolute === source || absolute.startsWith(source + sep))) return true;
   const file = shortPath(path);
   if (
     file.startsWith("demo/rust-blocks/") ||
+    file.startsWith("demo/rosetta/.lake/") ||
     file.startsWith("demo/dist/") ||
     file.startsWith("demo/workspace/.lake/") ||
     file.startsWith("demo/workspace/target/") ||
@@ -252,8 +255,7 @@ try {
   });
 
   viteServer.watcher.add([
-    rosettaModules,
-    ...rosettaConfigFiles,
+    ...rosettaSources,
     resolve(rootDir, "demo/externalGeneration.mjs"),
     resolve(rootDir, "demo/server.mjs"),
     resolve(rootDir, "demo/server"),

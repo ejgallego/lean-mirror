@@ -3,10 +3,10 @@ import { dirname, join, resolve } from "node:path";
 import { rosettaCheckoutConfig } from "../demo/server/rosetta.mjs";
 
 const [path, ...extra] = process.argv.slice(2);
-if (!path || extra.length) throw new Error("Usage: npm run demo:rosetta:checkout -- /path/to/packages/rosetta | --reset");
+if (!path || extra.length) throw new Error("Usage: npm run demo:rosetta:checkout -- /path/to/rosetta | --reset");
 if (path === "--reset") {
   await rm(rosettaCheckoutConfig, { force: true });
-  console.log("Rosetta uses the bundled fallback. Restart the demo to apply.");
+  console.log("Rosetta uses the pinned GitHub dependency. Restart the demo to apply.");
 } else {
   const root = resolve(path);
   await Promise.all([readFile(join(root, "Rosetta.lean")), readFile(join(root, "lakefile.toml")), readFile(join(root, "lean-toolchain"))]);

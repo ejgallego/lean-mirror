@@ -51,7 +51,7 @@ async function main() {
 
   console.log("[setup] Building the Lean examples…");
   await run("lake", ["build", "Helper", "RustComment", "AeneasDemo", "RustSnippets"], { cwd: workspace });
-  console.log("[setup] Building the Rosetta language-server host…");
+  console.log("[setup] Building the Rosetta bridge with Lake…");
   const { prepareRosetta } = await import("../demo/server/rosetta.mjs");
   await prepareRosetta();
   console.log("\n[setup] Ready! Run npm run demo, then open:\n" +

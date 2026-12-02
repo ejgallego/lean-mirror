@@ -3,7 +3,8 @@ defaultTargets = ["rosetta-bridge"]
 
 [[require]]
 name = "rosetta"
-path = "rosetta"
+git = "https://github.com/ejgallego/rosetta.git"
+rev = "b337f229799404683d3c413b0231c29479a4c684"
 
 [[lean_exe]]
 name = "rosetta-bridge"

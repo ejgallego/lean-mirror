@@ -141,17 +141,16 @@ is unchanged and that editing the Lean body still produces real proof errors.
 `?example=basic` selects the earlier Main.lean example. Both have raw Verso source and Rust
 LSP hovers. Render Rust in the gutter enables the preview and its Edit Rust /
 Preview Rust toggle; `?view=rendered` starts there. `?mode=rust` selects the retained
-Rust-driver workflow. The root project, demo workspace, and bundled Rosetta host all pin Lean 4.35.0.
+Rust-driver workflow. The root project, demo workspace, and Rosetta host all pin Lean 4.35.0.
 
 `npm run test:rosetta` builds the facade in `.demo-cache/rosetta-host` and tests all
 six editor features against rust-analyzer, plus versioned Cargo error recovery,
-Unicode/CRLF input, and orderly shutdown. It is included in `npm run ci`.
+Unicode/CRLF input, and cancellation during slow analyzer startup. It is included in `npm run ci`.
 The ordinary browser suite additionally checks source hovers after edits and
 source/rendered round trips, then drives rename, definition, completion,
 formatting, diagnostics, previews, and transport recovery through CodeMirror.
 
 Select a development checkout with
-`npm run demo:rosetta:checkout -- /path/to/packages/rosetta`. Its source changes
-rebuild the host automatically. CI uses the bundled snapshot when no checkout
-is selected. See [the host guide](../demo/rosetta/README.md) for package provenance
-and overrides. Building the host never modifies an override checkout.
+`npm run demo:rosetta:checkout -- /path/to/rosetta`. Its source changes
+rebuild the host automatically from a copy. CI uses the exact Git revision in
+the host’s Lake manifest. See the [Rosetta host guide](../demo/rosetta/README.md).

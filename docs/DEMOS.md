@@ -57,7 +57,7 @@ and Rust versions pinned in `lean-toolchain` and `rust-toolchain.toml` (includin
 rust-analyzer, rust-src, and rustfmt), runs `npm ci`, and builds the Lean examples
 and native Rosetta host. It does not start servers, reset fixtures, or change
 your default toolchains. Rerun it after pulling changes; the native builds are
-incremental. Setup needs network access for missing tools and npm dependencies.
+incremental. Setup needs network access for missing tools, npm dependencies, and Rosetta.
 If a step fails, fix the reported problem and rerun the same command.
 
 `npm run demo` starts both demos with the repository's toolchain pins. For UI
@@ -94,13 +94,12 @@ The Rust-driver experiment remains available at
 `http://127.0.0.1:5173/?mode=rust`, or through the `Main.rs` document button.
 The external Anneal wrapper still opens its Rust source by default.
 
-Rosetta is currently unpublished. This demo includes a pinned Apache-2.0 core
-snapshot and builds its native host under `.demo-cache/rosetta-host`. The root
-project, demo workspace, and bundled Rosetta all use Lean 4.35.0, selected by elan. Override `LEAN_DEMO_ROSETTA_ROOT` to use a
-local Rosetta core checkout. For ongoing development, select it once with
-`npm run demo:rosetta:checkout -- /path/to/packages/rosetta`; the demo watches
-its Lean sources and rebuilds after edits. The ignored local selection takes
-precedence over the bundled CI fallback. See [the Rosetta host guide](../demo/rosetta/README.md).
+Lake fetches the pinned Rosetta dependency and builds the host under
+`.demo-cache/rosetta-host`. The root project, demo workspace, and Rosetta host
+all use Lean 4.35.0. Select a local checkout with
+`npm run demo:rosetta:checkout -- /path/to/rosetta`, or set
+`LEAN_DEMO_ROSETTA_ROOT` for one run. The demo watches the selected checkout
+and builds a copy in its cache. See the [Rosetta host guide](../demo/rosetta/README.md).
 The first launch can take longer while the host toolchain is installed.
 
 The all-in-one script starts:

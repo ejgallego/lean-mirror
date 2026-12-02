@@ -45,7 +45,7 @@ jobs:
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
 
-      - name: Set up demos using the documented quickstart
+      - name: Set up demos and pinned Rosetta using the documented quickstart
         run: npm run demo:setup
 
       - name: Install Playwright browser

@@ -53,28 +53,25 @@ Lean toolchain pin have no new dependencies.
 
 ## Source and build
 
-The [vendored core provenance](vendor/UPSTREAM.md) identifies the upstream
-revision and Apache-2.0 license. This package is unpublished, so the demo keeps
-a reproducible snapshot with the documented server-status patch. The separate VersoRosetta Manual bridge
-is not needed for this Lean doc-comment host.
+Lake fetches [Rosetta at `b337f22`](https://github.com/ejgallego/rosetta/commit/b337f229799404683d3c413b0231c29479a4c684).
+The exact revision is recorded in `lakefile.toml` and `lake-manifest.json`.
+The root project, demo workspace, and Rosetta host use Lean 4.35.0.
+The demo builds the facade and its dependency under `.demo-cache/rosetta-host`.
 
-`demo/server/rosetta.mjs` copies the core and facade into
-`.demo-cache/rosetta-host`, preserving unchanged file contents, and runs Lake
-there. The root project, demo workspace, and bundled core all use Lean 4.35.0.
-An override checkout supplies its own host toolchain pin, selected by elan.
-
-For Rosetta development, select a local checkout once:
+Use this command to select a local checkout for Rosetta development.
 
 ```sh
-npm run demo:rosetta:checkout -- /path/to/packages/rosetta
+npm run demo:rosetta:checkout -- /path/to/rosetta
 ```
 
 The selection lives in the ignored `.demo-cache/rosetta-source.json`. Restart
 the demo after selecting a different checkout. Subsequent edits to its Lean
 modules, Lake configuration, or toolchain trigger a rebuild and browser reload.
-`npm run demo:rosetta:checkout -- --reset` restores the bundled fallback.
-`LEAN_DEMO_ROSETTA_ROOT` overrides either selection for one command.
-Builds write only to this repository's cache, never the selected checkout.
+The host copies the selected package's sources into `.demo-cache/rosetta-host/checkout`
+and builds the copy with the checkout's toolchain. The selected checkout remains
+untouched. `LEAN_DEMO_ROSETTA_ROOT` takes precedence for one command.
+`npm run demo:rosetta:checkout -- --reset` restores the pinned GitHub dependency.
+
 Run `npm run demo:setup` to install the pinned tools and build the demos, then
 `npm run demo` to start them.
 
@@ -122,12 +119,12 @@ startup can be retried with a new scope. Retained editor states preserve undo;
 active document reads and saves use the live view, and reopening it is a no-op.
 
 Rosetta's `rosetta/ready` reports rust-analyzer's explicit workspace-loading
-state; empty hover/token responses remain valid results. The documented core
-patch retains the latest status beyond notification-journal capacity. Diagnostic
+state. Rosetta retains the latest status beyond the notification journal's
+capacity. Empty hover and token responses remain valid results. Diagnostic
 tickets distinguish the owning connection from authored revisions and wire
 versions. The reverse demo sends Rust source and disk revision; the server derives
 the saved Lean projection with the same pure extractor used by the browser.
-`test:rosetta` runs the upstream mock lifecycle tests and the native host contract.
+`test:rosetta` runs the demo’s native facade contract, including cancellation during slow analyzer startup.
 
 ## Persistence and generation
 

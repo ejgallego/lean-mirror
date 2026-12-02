@@ -1,0 +1,16 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"url": "https://github.com/ejgallego/rosetta.git",
+   "type": "git",
+   "subDir": null,
+   "scope": "",
+   "rev": "b337f229799404683d3c413b0231c29479a4c684",
+   "name": "rosetta",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "b337f229799404683d3c413b0231c29479a4c684",
+   "inherited": false,
+   "configFile": "lakefile.toml"}],
+ "name": "lean_mirror_rosetta_host",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

@@ -9,9 +9,9 @@ provide public-API compatibility guarantees. Normal SemVer compatibility begins 
 
 ### Added
 
-- Shared Rust session ownership with bounded acquisition, backend lease release, and explicit analysis readiness. Rosetta mock lifecycle checks now run in CI.
+- Shared Rust session ownership with bounded acquisition, backend lease release, and explicit analysis readiness. CI runs the demo’s native Rosetta facade contract.
 
-- `npm run demo:setup` checks prerequisites, installs pinned Lean/Rust tools and locked npm dependencies, and builds both demos and Rosetta. Demo startup prints both URLs and cleans up its backend when startup fails.
+- `npm run demo:setup` checks prerequisites, installs pinned Lean/Rust tools and locked npm dependencies, and builds both demos with a pinned Rosetta dependency. Demo startup prints both URLs and cleans up its backend when startup fails.
 
 - A static Aeneas-style `bump` example whose Rust Verso docstring is attached to its Lean translation, with a self-contained checked-arithmetic model, a proved increment specification, and success/overflow evaluations. Rust edits do not regenerate Lean.
 
@@ -56,7 +56,7 @@ provide public-API compatibility guarantees. Normal SemVer compatibility begins 
 
 - Shorten the README's demo descriptions and setup notes, credit Lean's upstream infoview explicitly, and show screenshots of both nested-editor demos.
 
-- Root validation and the demo workspace now pin Lean 4.35.0, matching the bundled Rosetta host.
+- Root validation and the demo workspace now pin Lean 4.35.0, matching the Rosetta host and its pinned Lake dependency.
 
 - The full demo starts with raw, editable Verso source and Rust LSP hovers. Gutter controls and `?view=rendered` retain the rendered preview and full inline editor.
 
