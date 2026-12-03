@@ -113,7 +113,7 @@ export function createRustBlockSessions(rustBlocksDir, options = {}) {
   /** @param {string} key @param {string} code @param {number} [version] */
   function updateRustBlockDocument(key, code, version) {
     const entry = rustSessions.get(key);
-    if (!entry || entry.retired) return false;
+    if (!entry || entry.retired) return Promise.resolve(false);
     let state = rustBlockUpdateStates.get(key);
     if (!state) {
       state = { latestVersion: -1, queue: Promise.resolve() };
