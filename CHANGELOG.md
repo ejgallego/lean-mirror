@@ -50,6 +50,8 @@ provide public-API compatibility guarantees. Normal SemVer compatibility begins 
 
 ### Changed
 
+- Add `oxlint` correctness/promise linting (`npm run lint`) wired into `check:fast` and `ci`, and fix the two surfaced issues (`no-useless-catch`, `no-unsafe-optional-chaining`).
+
 - Refresh dev dependencies (`vite`, `vitest`, `ws`, and the `undici` override) to clear all `npm audit` findings. Enable `checkJs` typechecking (`tsconfig.js.json`) across `demo/server`, `demo/shared`, and `scripts/`, remove deprecated TypeScript 6.0 `baseUrl` settings, and add `npm run check:fast`.
 
 - Extract demo-local document snapshots and source-persistence sequencing into independently tested controllers.

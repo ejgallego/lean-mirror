@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "promise"],
+  "categories": {
+    "correctness": "error"
+  },
+  "rules": {
+    "unicorn/no-useless-spread": "off"
+  },
+  "ignorePatterns": [
+    "**/dist/**",
+    "**/test-results/**",
+    ".demo-cache/**",
+    "test/packed-consumer/**"
+  ]
+}
