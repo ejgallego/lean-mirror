@@ -5,6 +5,9 @@ import { resetDemoWorkspace } from "./reset-demo-workspace.mjs";
 
 const npxCommand = process.platform === "win32" ? "npx.cmd" : "npx";
 
+/**
+ * @param {{ arguments?: string[]; environment?: Record<string, string | undefined> }} [options]
+ */
 export async function runPlaywrightSuite({
   arguments: playwrightArguments = [],
   environment = {},

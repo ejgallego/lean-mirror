@@ -86,7 +86,7 @@ export async function prepareRosetta(env = process.env) {
     const child = spawn("lake", args, { cwd: target, env, stdio: "inherit" });
     child.once("error", reject);
     child.once("exit", (code, signal) => code === 0
-      ? resolveBuild()
+      ? resolveBuild(undefined)
       : reject(new Error(`Rosetta host build failed (${signal ?? code}).`)));
   });
   return join(target, ".lake", "build", "bin", "rosetta-bridge");

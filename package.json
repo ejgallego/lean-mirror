@@ -28,7 +28,7 @@
     "node": ">=20.19"
   },
   "overrides": {
-    "undici": "7.28.0"
+    "undici": "7.30.3"
   },
   "packageManager": "npm@11.11.0",
   "publishConfig": {
@@ -73,7 +73,8 @@
     "build:example:minimal": "vite build --config ./examples/minimal/vite.config.ts",
     "build:platform": "npm run build -w @leanprover/editor-platform",
     "build:vscode": "npm run build:platform && npm run build -w @leanprover/editor-platform-vscode",
-    "check": "tsc -p tsconfig.json --noEmit",
+    "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.js.json --noEmit",
+    "check:fast": "npm run check && npm run check:platform && npm run check:vscode && npm test && npm run test:platform && npm run test:vscode",
     "check:environment": "node ./scripts/check-ci-environment.mjs",
     "check:platform": "npm run check -w @leanprover/editor-platform",
     "check:vscode": "npm run check -w @leanprover/editor-platform-vscode",
@@ -146,8 +147,8 @@
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "typescript": "^6.0.2",
-    "vite": "^8.1.5",
-    "vitest": "^4.1.10",
-    "ws": "^8.21.1"
+    "vite": "^8.4.1",
+    "vitest": "^4.1.12",
+    "ws": "^8.23.1"
   }
 }

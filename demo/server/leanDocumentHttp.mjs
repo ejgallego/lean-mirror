@@ -1,7 +1,7 @@
 import { parseLeanDocumentSave } from "./leanDocuments.mjs";
 import { DemoRequestTooLargeError, readBoundedJsonBody } from "./security.mjs";
 
-export async function handleLeanDocumentRequest(req, res, { store, maxBodyBytes, headers = () => ({}) }) {
+export async function handleLeanDocumentRequest(req, res, { store, maxBodyBytes, headers = (_req) => ({}) }) {
   const respond = (status, text, json = false) => {
     res.writeHead(status, { ...headers(req), "Content-Type": json ? "application/json; charset=utf-8" : "text/plain; charset=utf-8" });
     res.end(text);

@@ -87,13 +87,18 @@ async function waitForBackend(child, timeoutMs = 120_000) {
         signal: AbortSignal.timeout(1_000),
       });
       if (response.ok) {
-        const status = await response.json();
+        const raw = await response.json();
+        const status = raw && typeof raw === "object"
+          ? /** @type {{ message?: unknown; phase?: unknown }} */ (raw)
+          : null;
         if (status?.phase === "ready") {
           return;
         }
         if (status?.phase === "failed") {
           throw new BackendPreparationFailedError(
-            status.message ?? "Minimal example backend preparation failed.",
+            typeof status.message === "string"
+              ? status.message
+              : "Minimal example backend preparation failed.",
           );
         }
       }

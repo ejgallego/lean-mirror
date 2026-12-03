@@ -28,7 +28,7 @@ export function encodeLspFrame(payload) {
 export function forwardLspFrames(stream, onMessage, {
   maxHeaderBytes = 8192,
   maxFrameBytes = 8 * 1024 * 1024,
-  onError = () => stream.destroy(),
+  onError = (_error) => stream.destroy(),
 } = {}) {
   let buffer = Buffer.alloc(0);
   let stopped = false;

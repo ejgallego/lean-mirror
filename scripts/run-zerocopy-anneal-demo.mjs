@@ -3,6 +3,7 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parseDemoSession } from "../demo/shared/demoProtocol.mjs";
 import { readDemoConfig } from "./demo-config.mjs";
 import {
   createZerocopyAnnealDemoEnv,
@@ -323,7 +324,7 @@ async function fetchSession(apiBase, timeoutMs) {
     try {
       const response = await fetch(`${apiBase}/session`);
       if (response.ok) {
-        return response.json();
+        return parseDemoSession(await response.json());
       }
       lastError = new Error(`Session request failed with ${response.status}`);
     } catch (error) {
