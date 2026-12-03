@@ -470,3 +470,17 @@ it("reserves Rust workspace slots before allocation and releases them after remo
   const second = await workspace.createRustBlockSession("second", "fn second() {}");
   await workspace.releaseRustBlockSession(second.key);
 });
+
+it("always returns a Promise<boolean> when updating missing or retired Rust sessions", async () => {
+  const { demoDir } = await createFixture();
+  const workspace = createDemoWorkspace(demoDir);
+  const missing = workspace.updateRustBlockDocument("missing-session", "fn a() {}", 1);
+  expect(missing).toBeInstanceOf(Promise);
+  await expect(missing).resolves.toBe(false);
+
+  const session = await workspace.createRustBlockSession("retire-me", "fn b() {}");
+  await workspace.releaseRustBlockSession(session.key);
+  const retired = workspace.updateRustBlockDocument(session.key, "fn c() {}", 2);
+  expect(retired).toBeInstanceOf(Promise);
+  await expect(retired).resolves.toBe(false);
+});

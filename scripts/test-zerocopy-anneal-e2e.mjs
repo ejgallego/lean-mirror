@@ -99,6 +99,7 @@ async function fetchSession() {
 async function waitForExternalDemo(childExited) {
   const deadline = Date.now() + readyTimeoutMs;
   let lastProgress = "";
+  let lastError = "";
   while (Date.now() < deadline) {
     const exited = await Promise.race([childExited, delay(0, null)]);
     if (exited) {
@@ -110,8 +111,10 @@ async function waitForExternalDemo(childExited) {
     let session = null;
     try {
       session = await fetchSession();
-    } catch {
+      lastError = "";
+    } catch (error) {
       // The wrapper may still be cloning, generating, or starting its backend.
+      lastError = error instanceof Error ? error.message : String(error);
     }
     if (session) {
       const examples = Array.isArray(session.availableExamples) ? session.availableExamples : [];
@@ -135,7 +138,8 @@ async function waitForExternalDemo(childExited) {
     await delay(500);
   }
   const expectation = warmExamples ? "all prepared examples" : "the active example";
-  throw new Error(`Timed out waiting for ${expectation} at ${demo.backendUrl}.`);
+  const detail = lastError ? ` Last error: ${lastError}` : "";
+  throw new Error(`Timed out waiting for ${expectation} at ${demo.backendUrl}.${detail}`);
 }
 
 async function main() {
