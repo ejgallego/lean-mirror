@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { rustEmbeddedLeanHostFingerprint } from "../../demo/externalGeneration.mjs";
 
 function commandAvailable(command: string): boolean {
@@ -52,6 +52,41 @@ async function pauseDemoClock(page: Page) {
   const start = new Date("2026-01-01T00:00:00Z");
   await page.clock.install({ time: start });
   await page.clock.pauseAt(new Date(start.getTime() + 60_000));
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function holdHiddenProjectionRead(page: Page) {
+  const loaded = deferred<string>();
+  const release = deferred<void>();
+  await page.route(url => url.pathname === "/document" &&
+    url.searchParams.get("uri")?.endsWith("/RustSnippets.lean") === true, async route => {
+    const response = await route.fetch();
+    loaded.resolve((await response.json()).text);
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  return { loaded: loaded.promise, release: release.resolve };
+}
+
+async function holdExampleSwitch(page: Page) {
+  await page.route("**/session", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: {
+      ...await response.json(),
+      availableExamples: [{ id: "next", label: "Next example", ready: true }],
+    } });
+  });
+  const release = deferred<void>();
+  await page.route("**/switch-example", async route => {
+    await release.promise;
+    await route.fulfill({ json: {} });
+  });
+  return release.resolve;
 }
 
 async function clickButtonByText(page: Page, text: string) {
@@ -254,6 +289,64 @@ test("demo reconnects Lean without remounting the active editor", async ({ page 
   await expect
     .poll(() => page.evaluate(() => window.__leanDemo?.currentDoc()))
     .toContain("#check Nat.succ");
+});
+
+test("Lean reconnect reconciles a Rust save made during the projection read", async ({ page }) => {
+  const watched = deferred<void>();
+  let reconnecting = false;
+  let projectionUri = "";
+  await page.routeWebSocket(/\/lsp$/, route => {
+    const server = route.connectToServer();
+    route.onMessage(message => {
+      const rpc = JSON.parse(String(message));
+      if (rpc.method === "workspace/didChangeWatchedFiles") {
+        const change = rpc.params.changes.find((item: { uri: string }) => item.uri.endsWith("/RustSnippets.lean"));
+        if (change) {
+          projectionUri = change.uri;
+          if (reconnecting) watched.resolve();
+        }
+      }
+      server.send(message);
+    });
+  });
+  await page.goto("/?mode=rust");
+  await expect(statusValue(page, "status")).toHaveText("Ready");
+  await expect(page.locator("#events")).toContainText("Rust driver saved; Lean snippets refreshed.");
+  const read = await holdHiddenProjectionRead(page);
+  const reconnect = page.evaluate(() => window.__leanDemo!.restartLean());
+  try {
+    expect(await read.loaded).toContain("#check Nat.succ");
+    reconnecting = true;
+    expect(await page.evaluate(() => window.__leanDemo!.replaceCurrentText("#check Nat.succ", "#check Nat.pred"))).toBe(true);
+    await watched.promise;
+    read.release();
+    await reconnect;
+    await page.evaluate(uri => window.__leanDemo!.openDocument(uri), projectionUri);
+    expect(await page.evaluate(() => window.__leanDemo!.currentDoc())).toContain("#check Nat.pred");
+  } finally {
+    read.release();
+  }
+});
+
+test("retired Lean reconnect leaves the example switch in control of status", async ({ page }) => {
+  const finishSwitch = await holdExampleSwitch(page);
+  const status = statusValue(page, "status");
+  await page.goto("/");
+  await expect(status).toHaveText("Ready");
+  const read = await holdHiddenProjectionRead(page);
+  const reconnect = page.evaluate(() => window.__leanDemo!.restartLean());
+  try {
+    await read.loaded;
+    await page.getByRole("button", { name: "Next example" }).click();
+    await expect(status).toHaveText("Switching example");
+    read.release();
+    await reconnect;
+    await expect(status).toHaveText("Switching example");
+    await expect(page.locator("#events")).not.toContainText("Lean server reconnected without remounting");
+  } finally {
+    read.release();
+    finishSwitch();
+  }
 });
 
 test("demo opens and syncs the embedded Rust widget", async ({ page }) => {
@@ -553,6 +646,44 @@ test("demo recovers Rust after a dropped connection without losing edits", async
   await expect(page.locator("#events")).toContainText("Rust server reconnected; editor state preserved.");
   expect(await page.evaluate(() => window.__leanDemo?.currentDoc())).toContain("a - b");
   expect(await page.evaluate(() => window.__leanDemo?.undo())).toBe(true);
+});
+
+test("retired Rust reconnect ends quietly on its last attempt", async ({ page }) => {
+  const finishSwitch = await holdExampleSwitch(page);
+  const finalInitialize = deferred<void>();
+  const finalClose = deferred<void>();
+  let initial: WebSocketRoute | undefined;
+  let connections = 0;
+  await page.routeWebSocket(/\/rust-main-lsp$/, route => {
+    const attempt = ++connections;
+    if (attempt === 1) {
+      initial = route;
+      route.connectToServer();
+      return;
+    }
+    if (attempt === 4) {
+      route.onClose(() => finalClose.resolve());
+    }
+    route.onMessage(message => {
+      const rpc = JSON.parse(String(message));
+      if (rpc.method !== "initialize") return;
+      if (attempt === 4) finalInitialize.resolve();
+      else route.send(JSON.stringify({ jsonrpc: "2.0", id: rpc.id,
+        error: { code: -32603, message: "injected Rust reconnect failure" } }));
+    });
+  });
+  await page.goto("/?mode=rust");
+  await expect(statusValue(page, "status")).toHaveText("Ready");
+  await initial!.close({ code: 1011, reason: "test interruption" });
+  try {
+    await finalInitialize.promise;
+    await page.getByRole("button", { name: "Next example" }).click();
+    await finalClose.promise;
+    await expect(statusValue(page, "status")).toHaveText("Switching example");
+    await expect(page.locator("#events")).not.toContainText("Rust reconnect failed:");
+  } finally {
+    finishSwitch();
+  }
 });
 
 test("external demo switches prepared examples and preserves embedded Lean diagnostics", async ({ page }) => {

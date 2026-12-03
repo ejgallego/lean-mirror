@@ -62,7 +62,7 @@ export async function bootDemoRuntime(options: DemoRuntimeOptions): Promise<Demo
     mountDocument,
     requestRestart: reason => options.requestRestart(reason),
     publishDiagnostics: params => projection.publishDiagnostics(params),
-    recordProjectionSync: version => projection.recordSync(version),
+    setProjectionFile: file => projection.setLeasedFile(file),
     filterHover(params) {
       if (!currentView || params.textDocument.uri !== currentUri) return false;
       const { line, character } = params.position;

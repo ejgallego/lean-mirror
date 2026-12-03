@@ -27,12 +27,14 @@ interface DemoRustSessionOptions {
   ui: DemoUi;
 }
 
+type RustConnection = ConnectionScope<{ client: LSPClient; socket: WebSocket }>;
+
 /** Own the standalone Rust driver connection and its editor diagnostics. */
 export function createDemoRustSession(options: DemoRustSessionOptions) {
   const rustBinding = new Compartment();
   const rustRuntime = new EditorServiceRuntime(options.ui.platformStore, rustService);
   const rustMainDiagnosticGate = new DiagnosticGenerationGate();
-  let rustConnection = new ConnectionScope<{ client: LSPClient; socket: WebSocket }>();
+  let rustConnection: RustConnection = new ConnectionScope();
   let rustClient: LSPClient | null = null;
   let rustSocket: WebSocket | null = null;
   let rustReconnectPromise: Promise<void> | null = null;
@@ -42,6 +44,7 @@ export function createDemoRustSession(options: DemoRustSessionOptions) {
 
   const rustProgress = workDoneProgress({
     onUpdate(update) {
+      if (options.isDisposed()) return;
       if (update.kind === "end") {
         const active = rustProgress.store.entries().at(-1);
         rustRuntime.recordConnectionStatus({
@@ -186,11 +189,10 @@ export function createDemoRustSession(options: DemoRustSessionOptions) {
     }
   }
 
-  async function connectRustGeneration(): Promise<void> {
+  async function connectRustGeneration(scope: RustConnection) {
     const { rustMainWebsocketUrl: websocketUrl } = options.session();
     if (!websocketUrl) return;
-    const scope = rustConnection;
-    await scope.open(async () => {
+    return scope.open(async () => {
       rustRuntime.connecting();
       const nextSocket = await options.sessionApi.connectWebSocket(websocketUrl, scope.signal);
       scope.own(() => nextSocket.close());
@@ -247,10 +249,13 @@ export function createDemoRustSession(options: DemoRustSessionOptions) {
       notifySaved();
       options.ui.logEvent("rust-analyzer initialized.");
       return { client: nextClient, socket: nextSocket };
-    }).catch(error => {
-      if (rustConnection === scope && !options.isDisposed()) rustConnection = new ConnectionScope();
-      throw error;
     });
+  }
+
+  async function connect(): Promise<void> {
+    if (rustReconnectPromise) return rustReconnectPromise;
+    if (rustConnection.disposed && !options.isDisposed()) rustConnection = new ConnectionScope();
+    await connectRustGeneration(rustConnection);
   }
 
   function reconnectRust(): Promise<void> {
@@ -265,16 +270,19 @@ export function createDemoRustSession(options: DemoRustSessionOptions) {
     rustProgress.clear();
     rustReconnectPromise = (async () => {
       for (let attempt = 0; attempt < 3 && !options.isDisposed(); attempt++) {
+        const scope = rustConnection;
         try {
-          await connectRustGeneration();
+          const connection = await connectRustGeneration(scope);
+          if (options.isDisposed() || scope !== rustConnection) return;
           const uri = options.session().rustMainDocumentUri;
           if (uri) {
-            rustMainDiagnosticGate.recordSync((rustClient as LSPClient | null)?.workspace.getFile(uri)?.version);
+            rustMainDiagnosticGate.recordSync(connection?.client.workspace.getFile(uri)?.version);
           }
           options.ui.logEvent("Rust server reconnected; editor state preserved.");
           return;
         } catch (error) {
-          rustConnection.dispose();
+          if (options.isDisposed() || scope !== rustConnection) return;
+          scope.dispose();
           rustConnection = new ConnectionScope();
           if (attempt === 2) {
             rustRuntime.recordConnectionStatus({ phase: "failed", message: String(error) });
@@ -297,7 +305,7 @@ export function createDemoRustSession(options: DemoRustSessionOptions) {
   return {
     runtime: rustRuntime,
     get client() { return rustClient; },
-    connect: connectRustGeneration,
+    connect,
     notifySaved,
     binding(uri: string) {
       return rustBinding.of(rustClient && uri === options.session().rustMainDocumentUri

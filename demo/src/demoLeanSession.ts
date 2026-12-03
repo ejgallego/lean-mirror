@@ -3,7 +3,7 @@ import type { EditorView } from "@codemirror/view";
 import { EditorServiceRuntime } from "@leanprover/editor-platform";
 import {
   createLeanEditorSession, createLeanWorkspace, createWebSocketTransport, leanFileProgress,
-  type LeanEditorSession, type LeanServerDocumentLease, type LeanWorkspace,
+  type LeanEditorSession, type LeanServerDocumentLease, type LeanWorkspace, type LeanWorkspaceFile,
 } from "codemirror-lean4-lsp";
 import {
   createLeanInfoviewHost, leanInfoviewClientNotifications, type LeanInfoviewHost,
@@ -31,7 +31,7 @@ interface DemoLeanSessionOptions {
   requestRestart(reason: string): void;
   filterHover(params: lsp.HoverParams): boolean;
   publishDiagnostics(params: lsp.PublishDiagnosticsParams): boolean;
-  recordProjectionSync(version?: number): void;
+  setProjectionFile(file: LeanWorkspaceFile | null): void;
 }
 
 /** Own Lean client generations, the infoview, and its hidden document lease. */
@@ -48,7 +48,7 @@ export function createDemoLeanSession(options: DemoLeanSessionOptions) {
   const leanRuntime = new EditorServiceRuntime(options.ui.platformStore, leanService);
   const leanProgress = leanFileProgress({
     onUpdate(update) {
-      if (update.uri !== options.currentUri()) {
+      if (options.isDisposed() || update.uri !== options.currentUri()) {
         return;
       }
       if (!update.state) {
@@ -88,7 +88,11 @@ export function createDemoLeanSession(options: DemoLeanSessionOptions) {
     };
   }
 
-  async function connectLeanGeneration(reconnect: boolean): Promise<void> {
+  function isCurrentConnection(candidate: WebSocket): boolean {
+    return !options.isDisposed() && socket === candidate;
+  }
+
+  async function connectLeanGeneration(reconnect: boolean): Promise<WebSocket> {
     const owner = leanSessionOwner;
     if (!owner) {
       throw new Error("Lean editor session is unavailable.");
@@ -119,14 +123,14 @@ export function createDemoLeanSession(options: DemoLeanSessionOptions) {
     client = connection.client;
     workspace = connection.client.workspace as LeanWorkspace;
     await connection.initialized;
-    if (options.isDisposed() || socket !== nextSocket) throw new Error("Lean connection retired during startup.");
+    if (!isCurrentConnection(nextSocket)) throw new Error("Lean connection retired during startup.");
     attachLeanSocketListeners(nextSocket);
+    return nextSocket;
   }
 
-  async function activateLeanInfoviewGeneration(): Promise<void> {
-    const activeClient = client;
+  async function activateLeanInfoviewGeneration(activeSocket: WebSocket): Promise<void> {
     const activeWorkspace = workspace;
-    if (!activeClient || !activeWorkspace || !leanInfoview) {
+    if (!isCurrentConnection(activeSocket) || !activeWorkspace || !leanInfoview) {
       return;
     }
     leanInfoview.serverRestarted(leanInitializeResult ?? undefined);
@@ -134,12 +138,16 @@ export function createDemoLeanSession(options: DemoLeanSessionOptions) {
     if (uri) {
       embeddedLeanServerLease?.release();
       const lease = await activeWorkspace.acquireServerDocument(uri);
-      if (options.isDisposed() || workspace !== activeWorkspace) {
+      if (!isCurrentConnection(activeSocket)) {
         lease?.release();
         return;
       }
+      if (activeSocket.readyState !== WebSocket.OPEN) {
+        lease?.release();
+        throw new Error("Lean WebSocket closed while activating the workspace.");
+      }
       embeddedLeanServerLease = lease;
-      options.recordProjectionSync(embeddedLeanServerLease?.file.version);
+      options.setProjectionFile(lease?.file ?? null);
     }
     leanInfoview.updateCursorLocation();
   }
@@ -161,21 +169,26 @@ export function createDemoLeanSession(options: DemoLeanSessionOptions) {
         message: "Lean server stopped.",
         reason,
       });
+      options.setProjectionFile(null);
       embeddedLeanServerLease?.release();
       embeddedLeanServerLease = null;
 
+      let activeSocket: WebSocket | undefined;
       try {
-        await connectLeanGeneration(true);
-        await activateLeanInfoviewGeneration();
+        activeSocket = await connectLeanGeneration(true);
+        await activateLeanInfoviewGeneration(activeSocket);
+        if (!isCurrentConnection(activeSocket)) return;
+        if (activeSocket.readyState !== WebSocket.OPEN) {
+          throw new Error("Lean WebSocket closed while activating the workspace.");
+        }
         leanRuntime.ready();
         options.ui.setStatus("Ready");
         options.ui.logEvent("Lean server reconnected without remounting the editor.");
       } catch (error) {
-        if (!options.isDisposed()) {
-          const message = error instanceof Error ? error.message : String(error);
-          options.ui.logEvent(`Lean generation reconnect failed: ${message}`);
-          options.requestRestart(`Lean generation reconnect failed: ${message}`);
-        }
+        if (options.isDisposed() || (activeSocket && !isCurrentConnection(activeSocket))) return;
+        const message = error instanceof Error ? error.message : String(error);
+        options.ui.logEvent(`Lean generation reconnect failed: ${message}`);
+        options.requestRestart(`Lean generation reconnect failed: ${message}`);
         throw error;
       }
     })();
@@ -204,9 +217,11 @@ export function createDemoLeanSession(options: DemoLeanSessionOptions) {
           semanticTokens: true,
         },
         notificationHandlers: {
-          "textDocument/publishDiagnostics": (_client, params: lsp.PublishDiagnosticsParams) => {
+          "textDocument/publishDiagnostics": (sender, params: lsp.PublishDiagnosticsParams) => {
+            if (options.isDisposed() || sender !== client) return true;
+            if (options.publishDiagnostics(params)) return true;
             leanInfoview?.forwardServerNotification("textDocument/publishDiagnostics", params);
-            return options.publishDiagnostics(params);
+            return false;
           },
         },
         unhandledNotification(_client, method, params) {
@@ -238,7 +253,7 @@ export function createDemoLeanSession(options: DemoLeanSessionOptions) {
       },
     });
 
-    await connectLeanGeneration(false);
+    const activeSocket = await connectLeanGeneration(false);
     leanRuntime.ready();
     leanInfoview = createLeanInfoviewHost({
       client() {
@@ -261,7 +276,7 @@ export function createDemoLeanSession(options: DemoLeanSessionOptions) {
         return workspace;
       },
     });
-    await activateLeanInfoviewGeneration();
+    await activateLeanInfoviewGeneration(activeSocket);
   }
 
   return {

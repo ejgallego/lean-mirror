@@ -1,6 +1,6 @@
 import type { LSPClient } from "@codemirror/lsp-client";
 import type { EditorServiceRuntime } from "@leanprover/editor-platform";
-import type { LeanWorkspace } from "codemirror-lean4-lsp";
+import type { LeanWorkspace, LeanWorkspaceFile } from "codemirror-lean4-lsp";
 import type * as lsp from "vscode-languageserver-protocol";
 
 import { DiagnosticGenerationGate, type DiagnosticGenerationTicket } from "./diagnosticGeneration.js";
@@ -23,6 +23,7 @@ interface EmbeddedLeanProjectionOptions {
 export function createEmbeddedLeanProjection(options: EmbeddedLeanProjectionOptions) {
   let embeddedLeanDiagnosticTimer: ReturnType<typeof setTimeout> | null = null;
   let lastEmbeddedLeanDocument: EmbeddedLeanDocument | null = null;
+  let leasedFile: LeanWorkspaceFile | null = null;
   const embeddedLeanDiagnosticGate = new DiagnosticGenerationGate();
   const features = createEmbeddedLeanLspFeatures({
     client: options.client,
@@ -30,34 +31,40 @@ export function createEmbeddedLeanProjection(options: EmbeddedLeanProjectionOpti
     documentUri: options.documentUri,
   });
 
+  function synchronize(file: LeanWorkspaceFile, document: EmbeddedLeanDocument): void {
+    const { uri } = file;
+    options.workspace()?.updateFile(uri, {
+      changes: { from: 0, insert: document.doc, to: file.doc.length },
+    });
+    options.client()?.sync();
+    options.client()?.notification("textDocument/didSave", {
+      text: document.doc,
+      textDocument: { uri },
+    });
+    const ticket = embeddedLeanDiagnosticGate.recordSync(file.version);
+    scheduleEmbeddedLeanDiagnosticPull(uri, ticket);
+  }
+
   function update(uri: string, document: EmbeddedLeanDocument): void {
     if (uri !== options.documentUri()) return;
+    embeddedLeanDiagnosticGate.beginEdit();
     lastEmbeddedLeanDocument = document;
-    const leanDocument = document.doc;
-    const workspace = options.workspace();
-    const leanFile = workspace?.getFile(uri);
-    if (leanFile) {
-      embeddedLeanDiagnosticGate.beginEdit();
-      workspace?.updateFile(uri, {
-        changes: {
-          from: 0,
-          insert: leanDocument,
-          to: leanFile.doc.length,
-        },
-      });
-      options.client()?.sync();
-      options.client()?.notification("textDocument/didSave", {
-        text: leanDocument,
-        textDocument: { uri: uri },
-      });
-      const ticket = embeddedLeanDiagnosticGate.recordSync(leanFile.version);
-      scheduleEmbeddedLeanDiagnosticPull(uri, ticket);
-    }
+    if (leasedFile) synchronize(leasedFile, document);
     options.client()?.notification("workspace/didChangeWatchedFiles", {
-      changes: [
-        { type: 2, uri: uri },
-      ],
+      changes: [{ type: 2, uri }],
     });
+  }
+
+  function setLeasedFile(file: LeanWorkspaceFile | null): void {
+    leasedFile = file;
+    if (!file) {
+      embeddedLeanDiagnosticGate.beginEdit();
+      return;
+    }
+    // A save can arrive while the lease is loading its previous disk snapshot.
+    const document = lastEmbeddedLeanDocument;
+    if (document && file.doc.toString() !== document.doc) synchronize(file, document);
+    else embeddedLeanDiagnosticGate.recordSync(file.version);
   }
 
   function applyEmbeddedLeanDiagnostics(params: lsp.PublishDiagnosticsParams): void {
@@ -141,9 +148,7 @@ export function createEmbeddedLeanProjection(options: EmbeddedLeanProjectionOpti
       const uri = options.documentUri();
       if (uri) options.ui.setDocumentDiagnostics(uri, []);
     },
-    recordSync(version?: number) {
-      embeddedLeanDiagnosticGate.recordSync(version);
-    },
+    setLeasedFile,
     publishDiagnostics(params: lsp.PublishDiagnosticsParams): boolean {
       if (params.uri === options.documentUri() && !embeddedLeanDiagnosticGate.acceptsPush(params.version)) {
         return true;
