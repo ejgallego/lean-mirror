@@ -10,7 +10,10 @@ public Lean library or the editor-platform package.
 | `DemoDocuments` | Retained editor states, authored revisions, immutable source snapshots | Views, network connections, disk writes |
 | `SourcePersistence` | Debounce cancellation, save ordering, request sequences, acknowledged disk revisions | Editor mutations, UI status, generator implementation |
 | `ConnectionScope` | One connection generation and its acquisition/cleanup obligations | Document contents and save policy |
-| Demo runtime | Mounting views, workflow capabilities, infoview, and presentation of outcomes | Independent copies of persistence counters or cached text |
+| `demoRuntime.ts` | Mounting and switching views, boot ordering, and UI binding | Independent copies of persistence counters or cached text |
+| `rustMainWorkflow.ts` | Source saves, extraction freshness, regeneration, and the auto-regeneration timer | Language-server connections |
+| `demoLeanSession.ts` and `demoRustSession.ts` | Lean and Rust connections, progress, and recovery. The Lean session owns the infoview and its document lease. | Authored text and save ordering |
+| `embeddedLeanProjection.ts` | Hidden Lean document synchronization, embedded Lean diagnostics, and source mapping for hovers and the infoview | Source saves and generation |
 
 ## Document snapshots
 
@@ -53,8 +56,9 @@ external generator. UI callbacks check disposal and snapshot identity separately
 | Lean-in-Rust example | Rust buffer, including Lean comments | Revision-checked Rust save | Disposable extracted Lean snippets; projection failure is separate from source commitment |
 | External Anneal example | External Rust buffer | Revision-checked Rust save | Generation from an acknowledged snapshot; failure leaves source saved and newer edits intact |
 
-The runtime presents these differences. The controllers do not infer workflow
-capabilities from filenames or implement regeneration policy.
+The runtime presents these differences. The Rust workflow reads generation
+capabilities from the backend session and uses the document and persistence
+controllers for authored snapshots and save receipts.
 
 ## Verification
 
